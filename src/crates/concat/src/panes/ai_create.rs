@@ -109,7 +109,10 @@ pub enum AiMsg {
     EnhanceModelPicked(String),
     EnhanceTest,
     EnhanceTested(Box<Result<String, String>>),
-    EnhanceModels(Vec<String>),
+    /// The enhancer models to pick from, as (id, label) pairs, and
+    /// whether the app server listed them - its models load on
+    /// Enhance, so a first pick is made for the person.
+    EnhanceModels(Vec<(String, String)>, bool),
     StepsChanged(i32),
     PlacementChanged(i32),
     SeedRandomChanged(bool),
@@ -177,8 +180,9 @@ pub struct AiCreatePane {
     pub enhance_connection: String,
     pub enhance_connected: bool,
     pub enhance_testing: bool,
-    /// The models the enhancer server listed, when it lists any.
-    pub enhance_models: Vec<String>,
+    /// The models the enhancer server listed, as (id, label)
+    /// pairs: the picker shows labels, the pick kept is the id.
+    pub enhance_models: Vec<(String, String)>,
     /// The prompt box being enhanced, while one is.
     pub enhancing: Option<i32>,
     /// What each prompt box held before its last enhance, so the
@@ -558,7 +562,14 @@ impl AiCreatePane {
                 + self.music_lyrics.chars().count()
                 > comfy::MUSIC_CHAR_LIMIT,
             enhance_address: self.enhance_address.as_str().into(),
-            enhance_model: self.enhance_model.as_str().into(),
+            // The picker reads labels; the id is what is kept.
+            enhance_model: self
+                .enhance_models
+                .iter()
+                .find(|(id, _)| id == &self.enhance_model)
+                .map(|(_, label)| label.as_str())
+                .unwrap_or(&self.enhance_model)
+                .into(),
             enhance_detail: self.enhance_detail as i32,
             enhance_connection: self.enhance_connection.as_str().into(),
             enhance_connected: self.enhance_connected,
@@ -699,10 +710,22 @@ impl AiCreatePane {
                         .collect();
                     return;
                 }
+                if kind == 4 {
+                    // Enhancer models are found by their labels.
+                    self.matches = self
+                        .enhance_models
+                        .iter()
+                        .filter(|(_, label)| {
+                            query.is_empty() || label.to_lowercase().contains(&query)
+                        })
+                        .take(300)
+                        .map(|(_, label)| label.clone())
+                        .collect();
+                    return;
+                }
                 let list = match kind {
                     1 => &self.loras,
                     2 => &self.checkpoints,
-                    4 => &self.enhance_models,
                     _ => &self.models,
                 };
                 self.matches = list
@@ -858,8 +881,16 @@ impl AiCreatePane {
                 self.enhance_connection.clear();
                 self.save_prefs(studio);
             }
-            AiMsg::EnhanceModelPicked(name) => {
-                self.enhance_model = name;
+            AiMsg::EnhanceModelPicked(label) => {
+                // The picker hands back the label it showed; the
+                // id behind it is the pick kept. A name typed by
+                // hand, matching no label, is kept as typed.
+                self.enhance_model = self
+                    .enhance_models
+                    .iter()
+                    .find(|(_, held)| held == &label)
+                    .map(|(id, _)| id.clone())
+                    .unwrap_or(label);
                 self.save_prefs(studio);
             }
             AiMsg::EnhanceTest => self.test_enhancer(),
@@ -877,9 +908,23 @@ impl AiCreatePane {
                     }
                 }
             }
-            AiMsg::EnhanceModels(models) => {
+            AiMsg::EnhanceModels(models, from_app) => {
                 if !models.is_empty() {
                     self.enhance_models = models;
+                    // The app server's models load on Enhance, so
+                    // with none picked yet the first one on the
+                    // machine is picked and remembered - all the
+                    // person starts is the server.
+                    if from_app
+                        && self.enhance_model.is_empty()
+                        && let Some((id, _)) = self
+                            .enhance_models
+                            .iter()
+                            .find(|(_, label)| !label.ends_with("(not downloaded)"))
+                    {
+                        self.enhance_model = id.clone();
+                        self.save_prefs(studio);
+                    }
                 }
             }
             AiMsg::StepsChanged(index) => {

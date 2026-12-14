@@ -75,8 +75,22 @@ impl AiCreatePane {
                         studio.handle(Msg::AiCreate(AiMsg::EnhanceNote(t("ai.freeingComfy"))));
                     });
                 });
-                concat_host::prompt_enhance::Client::new(&address, &model)
-                    .enhance(kind, detail, &context, &prompt)
+                concat_host::prompt_enhance::Client::new(&address, &model).enhance(
+                    kind,
+                    detail,
+                    &context,
+                    &prompt,
+                    &|note| {
+                        let words = match note {
+                            concat_host::prompt_enhance::Note::LoadingModel => {
+                                t("ai.loadingEnhancerModel")
+                            }
+                        };
+                        on_ui(move |studio, _, _| {
+                            studio.handle(Msg::AiCreate(AiMsg::EnhanceNote(words)));
+                        });
+                    },
+                )
             },
             move |studio, _, _, result| {
                 studio.handle(Msg::AiCreate(AiMsg::EnhanceDone(box_, Box::new(result))));
@@ -112,8 +126,8 @@ impl AiCreatePane {
                     .models()
                     .unwrap_or_default()
             },
-            |studio, _, _, models| {
-                studio.handle(Msg::AiCreate(AiMsg::EnhanceModels(models)));
+            |studio, _, _, (models, from_app)| {
+                studio.handle(Msg::AiCreate(AiMsg::EnhanceModels(models, from_app)));
             },
         );
     }

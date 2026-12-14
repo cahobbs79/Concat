@@ -22,6 +22,18 @@
 //! ComfyUI is asked to free its models when the card is tight (see
 //! the ComfyUI client's `free_for_enhance`). Both are best effort -
 //! a server that will not unload never blocks the work.
+//!
+//! The app server that owns the enhancer (the platform and its
+//! standalone sibling) is more than a model server: it knows the
+//! person's models, and enhancing through it is what loads one.
+//! When it answers, its models fill the picker by their labels, and
+//! an enhance first asks it to load the picked model - a short
+//! throwaway enhance, since loading is all that door does besides
+//! answering - then the real enhance runs against the loaded model
+//! with the recipes here, so every box, music and lyrics included,
+//! is written the same way. All the person starts is the app
+//! server; the model wakes on the first Enhance and swaps when a
+//! different one is picked.
 
 use std::time::Duration;
 
@@ -680,6 +692,161 @@ pub fn loaded_instances(body: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// One model the app server knows: the id it is asked for by, the
+/// label the person reads, and whether its file is on the machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppModel {
+    /// The id the server is asked for it by.
+    pub id: String,
+    /// The name the person reads in the picker.
+    pub label: String,
+    /// Whether its file is on the machine.
+    pub present: bool,
+}
+
+/// What the app server said about itself: its models, the one
+/// loaded, and the port its model process listens on.
+#[derive(Clone, Debug, Default)]
+pub struct AppStatus {
+    /// Every model the server knows, on the machine first.
+    pub models: Vec<AppModel>,
+    /// The loaded model's id, and whether it is on the CPU.
+    pub loaded: Option<(String, bool)>,
+    /// Where its model process listens once loaded.
+    pub llama_port: u16,
+}
+
+/// The app server's status, read from its answer. Nothing where
+/// the answer is not that shape - some other server answered.
+pub fn parse_app_status(body: &Value) -> Option<AppStatus> {
+    let models = body.get("models")?.as_object()?;
+    let mut listed: Vec<AppModel> = models
+        .iter()
+        .map(|(id, info)| AppModel {
+            id: id.clone(),
+            label: info
+                .get("label")
+                .and_then(Value::as_str)
+                .filter(|label| !label.trim().is_empty())
+                .unwrap_or(id)
+                .to_owned(),
+            present: info
+                .get("present")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+        .collect();
+    // Models on the machine first, then by label: the picker leads
+    // with what can actually load.
+    listed.sort_by(|a, b| {
+        b.present
+            .cmp(&a.present)
+            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+    });
+    let loaded = body.get("loaded").and_then(|loaded| {
+        let model = loaded.get("model")?.as_str()?;
+        let cpu = loaded.get("cpu").and_then(Value::as_bool).unwrap_or(false);
+        Some((model.to_owned(), cpu))
+    });
+    let llama_port = body
+        .get("llama_port")
+        .and_then(Value::as_u64)
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port > 0)
+        .unwrap_or(8099);
+    Some(AppStatus {
+        models: listed,
+        loaded,
+        llama_port,
+    })
+}
+
+/// Where the app server might be, in order: the address given,
+/// then - when that address is the model process itself on this
+/// machine - the apps that own it, on their ports.
+pub fn app_candidates(base: &str) -> Vec<String> {
+    let mut candidates = vec![base.to_owned()];
+    if let Some(host) = llama_host(base) {
+        for port in [3002, 3000] {
+            candidates.push(format!("http://{host}:{port}"));
+        }
+    }
+    candidates
+}
+
+/// The ask that loads a model on the app server. Its enhance door
+/// is the only one that loads, and it answers with its own recipes,
+/// so the ask is a short throwaway whose answer is thrown away;
+/// the real enhance then runs against the loaded model with the
+/// recipes here. `free: keep` leaves the model up for the enhances
+/// after this one - a generation unloads it either way.
+pub fn wake_body(model: &str, enhance_id: &str) -> Value {
+    json!({
+        "tab": "igen",
+        "prompt": "a plain grey square on a white background",
+        "model": model,
+        "detail": "little",
+        "free": "keep",
+        "busy": false,
+        "on_busy": "wait",
+        "enhance_id": enhance_id,
+    })
+}
+
+/// What a wake ask came back as: the model is up, or why not, in
+/// the server's own plain words where it gave them.
+pub fn parse_wake(body: &Value) -> Result<(), String> {
+    if body.get("ok").and_then(Value::as_bool) == Some(true) {
+        return Ok(());
+    }
+    match body.get("status").and_then(Value::as_str) {
+        Some("enhance_busy") => Err(
+            "An enhance is already running on the model server. Wait for it \
+             to finish, then enhance again."
+                .to_owned(),
+        ),
+        Some("busy") => Err("The model server is waiting for a ComfyUI job to finish. \
+             Enhance again when it has."
+            .to_owned()),
+        Some("cancelled") => {
+            Err("Loading the enhancer model was stopped. Enhance again to retry.".to_owned())
+        }
+        _ => {
+            let words = body
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if words.is_empty() {
+                Err("The model server would not load the enhancer model.".to_owned())
+            } else {
+                Err(words.to_owned())
+            }
+        }
+    }
+}
+
+/// The app server's model process, at the app's host and the port
+/// the app said it listens on.
+pub fn llama_base(app: &str, llama_port: u16) -> String {
+    let (scheme, rest) = app.split_once("://").unwrap_or(("http", app));
+    let host = rest.split('/').next().unwrap_or(rest);
+    let host = match host.rsplit_once(':') {
+        // A bracketed IPv6 host keeps its brackets and loses only
+        // a port after them.
+        Some((head, _)) if !head.is_empty() => head,
+        _ => host,
+    };
+    format!("{scheme}://{host}:{llama_port}")
+}
+
+/// A word about an enhance under way, for the page to say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Note {
+    /// The picked model is being loaded by the app server, which
+    /// can take a while the first time.
+    LoadingModel,
+}
+
 /// A local model server, at the address the person gave.
 pub struct Client {
     base: String,
@@ -701,8 +868,8 @@ impl Client {
     fn unreachable(&self, failure: &net::Failure) -> String {
         match failure.cause {
             net::Cause::Refused | net::Cause::Timeout | net::Cause::Offline => format!(
-                "The enhancer model did not answer at {}. Is the model server \
-                 running, with a model loaded?",
+                "The enhancer model did not answer at {}. Start your master \
+                 platform server, or change the enhancer address in Settings.",
                 self.base
             ),
             cause => format!(
@@ -714,15 +881,12 @@ impl Client {
     }
 
     fn get_json(&self, path: &str) -> Result<Value, String> {
-        let url = format!("{}{path}", self.base);
-        let response = net::get(
-            &url,
-            CONNECT,
-            Duration::from_secs(30),
-            Trust::System,
-            &|r| r,
-        )
-        .map_err(|failure| self.unreachable(&failure))?;
+        self.get_json_at(&format!("{}{path}", self.base))
+    }
+
+    fn get_json_at(&self, url: &str) -> Result<Value, String> {
+        let response = net::get(url, CONNECT, Duration::from_secs(30), Trust::System, &|r| r)
+            .map_err(|failure| self.unreachable(&failure))?;
         let text = response.into_string().map_err(|error| {
             format!("The enhancer answered, but not in a way Concat reads: {error}")
         })?;
@@ -731,13 +895,55 @@ impl Client {
         })
     }
 
-    /// The models the server lists, when it lists any.
-    pub fn models(&self) -> Result<Vec<String>, String> {
+    /// The app server that owns the enhancer, where it answers:
+    /// its address and what it said about itself. Nothing where no
+    /// app server is there - a plain model server, or none running.
+    pub fn app_status(&self) -> Option<(String, AppStatus)> {
+        for candidate in app_candidates(&self.base) {
+            if let Ok(body) = self.get_json_at(&format!("{candidate}/enhancer/status"))
+                && let Some(status) = parse_app_status(&body)
+            {
+                return Some((candidate, status));
+            }
+        }
+        None
+    }
+
+    /// The models to pick from, as (id, label) pairs, and whether
+    /// they came from the app server - whose models load on
+    /// Enhance - rather than a plain model server's list. The app
+    /// server is asked first: it knows every model the person has,
+    /// loaded or not, where a plain server lists only its own.
+    pub fn models(&self) -> Result<(Vec<(String, String)>, bool), String> {
+        if let Some((_, status)) = self.app_status() {
+            let listed = status
+                .models
+                .iter()
+                .map(|model| {
+                    let label = if model.present {
+                        model.label.clone()
+                    } else {
+                        format!("{} (not downloaded)", model.label)
+                    };
+                    (model.id.clone(), label)
+                })
+                .collect();
+            return Ok((listed, true));
+        }
+        let plain = |names: Vec<String>| {
+            (
+                names
+                    .into_iter()
+                    .map(|name| (name.clone(), name))
+                    .collect::<Vec<_>>(),
+                false,
+            )
+        };
         match self.get_json("/v1/models") {
             Ok(body) => {
                 let names = parse_models(&body);
                 if !names.is_empty() {
-                    return Ok(names);
+                    return Ok(plain(names));
                 }
             }
             Err(error) => {
@@ -745,7 +951,7 @@ impl Client {
                 if let Ok(body) = self.get_json("/api/tags") {
                     let names = parse_models(&body);
                     if !names.is_empty() {
-                        return Ok(names);
+                        return Ok(plain(names));
                     }
                 }
                 return Err(error);
@@ -754,20 +960,59 @@ impl Client {
         if let Ok(body) = self.get_json("/api/tags") {
             let names = parse_models(&body);
             if !names.is_empty() {
-                return Ok(names);
+                return Ok(plain(names));
             }
         }
-        Ok(Vec::new())
+        Ok((Vec::new(), false))
     }
 
     /// Whether the model server is there, and what it has loaded.
+    /// With the app server answering, it says which model Enhance
+    /// will load, since none needs to be up yet.
     pub fn test(&self) -> Result<String, String> {
-        let names = self.models()?;
+        if let Some((_, status)) = self.app_status() {
+            let label_of = |id: &str| {
+                status
+                    .models
+                    .iter()
+                    .find(|model| model.id == id)
+                    .map(|model| model.label.clone())
+                    .unwrap_or_else(|| id.to_owned())
+            };
+            let picked = if self.model.is_empty() {
+                status
+                    .models
+                    .iter()
+                    .find(|model| model.present)
+                    .map(|model| model.label.clone())
+            } else {
+                Some(label_of(&self.model))
+            };
+            return Ok(match (&status.loaded, &picked) {
+                (Some((loaded, _)), Some(picked)) if label_of(loaded) == *picked => {
+                    format!("The model server answered, with {picked} loaded.")
+                }
+                (Some((loaded, _)), Some(picked)) => format!(
+                    "The model server answered, with {} loaded. Enhance will \
+                     load {picked} instead.",
+                    label_of(loaded)
+                ),
+                (None, Some(picked)) => format!(
+                    "The model server answered. No model is loaded yet - \
+                     Enhance will load {picked}."
+                ),
+                (_, None) => "The model server answered, but none of its models \
+                              are downloaded yet. Set one up in the platform, \
+                              then pick it here."
+                    .to_owned(),
+            });
+        }
+        let (names, _) = self.models()?;
         Ok(match names.len() {
             0 => "The model server answered. It listed no models, so the loaded \
                   model will be used."
                 .to_owned(),
-            1 => format!("The model server answered, with {} loaded.", names[0]),
+            1 => format!("The model server answered, with {} loaded.", names[0].1),
             count => format!("The model server answered, with {count} models listed."),
         })
     }
@@ -843,14 +1088,16 @@ impl Client {
     /// some local servers know only the plain shape.
     fn chat(
         &self,
+        base: &str,
+        model: &str,
         messages: &[Value],
         detail: Detail,
         schema: &Value,
         plain: &mut bool,
     ) -> Result<String, String> {
-        let url = format!("{}/v1/chat/completions", self.base);
+        let url = format!("{base}/v1/chat/completions");
         let ask = |messages: &[Value], schema: Option<&Value>| {
-            let body = request_body(&self.model, messages, detail, schema).to_string();
+            let body = request_body(model, messages, detail, schema).to_string();
             net::post_json(&url, CONNECT, ANSWER, Trust::System, &|r| r, &body)
         };
         let read = |response: ureq::Response| -> Result<String, String> {
@@ -915,6 +1162,63 @@ impl Client {
         self.unreachable(&failure)
     }
 
+    /// The model Enhance loads on the app server: the pick, where
+    /// the server still knows it, else the first of its models on
+    /// the machine. A pick the server no longer knows is said
+    /// plainly rather than quietly swapped for another model.
+    fn pick_app_model(&self, status: &AppStatus) -> Result<String, String> {
+        if self.model.is_empty() {
+            return status
+                .models
+                .iter()
+                .find(|model| model.present)
+                .map(|model| model.id.clone())
+                .ok_or_else(|| {
+                    "None of the model server's models are downloaded yet. Set \
+                     one up in the platform, then pick it in Settings."
+                        .to_owned()
+                });
+        }
+        if status.models.iter().any(|model| model.id == self.model) {
+            return Ok(self.model.clone());
+        }
+        Err("The enhancer model picked in Settings is not on the model \
+             server anymore. Pick another one there, then enhance again."
+            .to_owned())
+    }
+
+    /// Ask the app server to load `model`, and wait for it. Loading
+    /// a big model takes minutes, so the wait is generous; the
+    /// server's own plain words come back where it refused.
+    fn wake(&self, app: &str, model: &str) -> Result<(), String> {
+        let enhance_id = format!(
+            "concat-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|since| since.as_nanos())
+                .unwrap_or_default()
+        );
+        let body = wake_body(model, &enhance_id).to_string();
+        let url = format!("{app}/enhancer/enhance");
+        let response = net::post_json(
+            &url,
+            CONNECT,
+            Duration::from_secs(900),
+            Trust::System,
+            &|r| r,
+            &body,
+        )
+        .map_err(|failure| self.answered_or_not(*failure))?;
+        let text = response.into_string().map_err(|error| {
+            format!("The model server answered, but not in a way Concat reads: {error}")
+        })?;
+        let body: Value = serde_json::from_str(&text).map_err(|error| {
+            format!("The model server answered, but not in a way Concat reads: {error}")
+        })?;
+        parse_wake(&body)
+    }
+
     /// One prompt box's words, enhanced. An answer that drops a tag,
     /// changes dialogue or comes back far shorter than asked is sent
     /// back to be fixed, twice at most; the best answer is kept
@@ -926,10 +1230,31 @@ impl Client {
         detail: Detail,
         context: &Context,
         prompt: &str,
+        note: &dyn Fn(Note),
     ) -> Result<String, String> {
         if prompt.trim().is_empty() {
             return Err("Write a prompt first, then enhance it.".to_owned());
         }
+        // Where the words are sent, and the model named there. With
+        // the app server answering, it loads the picked model
+        // first and the words go to that model unnamed, the way
+        // its own page asks; without it, the address given is the
+        // model server and the pick is named as before.
+        let (base, model) = match self.app_status() {
+            Some((app, status)) => {
+                let picked = self.pick_app_model(&status)?;
+                let loaded = status
+                    .loaded
+                    .as_ref()
+                    .is_some_and(|(model, cpu)| model == &picked && !cpu);
+                if !loaded {
+                    note(Note::LoadingModel);
+                    self.wake(&app, &picked)?;
+                }
+                (llama_base(&app, status.llama_port), String::new())
+            }
+            None => (self.base.clone(), self.model.clone()),
+        };
         let (system, user, shape) = recipe(kind, detail, context, prompt);
         let mut messages = vec![
             json!({ "role": "system", "content": system }),
@@ -941,7 +1266,7 @@ impl Client {
         let mut best: Option<(usize, usize, String)> = None;
         let mut last_error = String::new();
         for _ in 0..3 {
-            let content = self.chat(&messages, detail, &shape, &mut plain)?;
+            let content = self.chat(&base, &model, &messages, detail, &shape, &mut plain)?;
             let fields = match parse_fields(&content) {
                 Ok(fields) => fields,
                 Err(error) => {
@@ -1154,6 +1479,83 @@ mod tests {
             llama_host("http://localhost:8100").as_deref(),
             Some("localhost")
         );
+    }
+
+    #[test]
+    fn app_status_lists_models_and_the_loaded_one() {
+        let body = json!({
+            "ok": true,
+            "llama_port": 8099,
+            "loaded": { "model": "second", "cpu": false, "vision": true },
+            "models": {
+                "first": { "label": "First Model", "present": false },
+                "second": { "label": "Second Model", "present": true },
+                "third": { "label": "", "present": true },
+            },
+        });
+        let status = parse_app_status(&body).expect("status");
+        // On the machine first, then by label; a missing label
+        // falls back to the id.
+        let ids: Vec<&str> = status.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["second", "third", "first"]);
+        assert_eq!(status.models[1].label, "third");
+        assert_eq!(status.loaded, Some(("second".to_owned(), false)));
+        assert_eq!(status.llama_port, 8099);
+
+        // Nothing loaded, no port named: the usual port.
+        let status = parse_app_status(&json!({ "models": {}, "loaded": null })).expect("empty");
+        assert!(status.models.is_empty());
+        assert!(status.loaded.is_none());
+        assert_eq!(status.llama_port, 8099);
+
+        // Some other server's answer is not an app status.
+        assert!(parse_app_status(&json!({ "data": [] })).is_none());
+        assert!(parse_app_status(&json!({ "models": [] })).is_none());
+    }
+
+    #[test]
+    fn app_candidates_and_llama_base() {
+        // The model process itself: its owning apps beside it.
+        assert_eq!(
+            app_candidates(DEFAULT_ADDRESS),
+            [
+                "http://127.0.0.1:8099",
+                "http://127.0.0.1:3002",
+                "http://127.0.0.1:3000",
+            ]
+        );
+        // The app server named outright, or a plain model server:
+        // only itself is asked.
+        assert_eq!(
+            app_candidates("http://127.0.0.1:3002"),
+            ["http://127.0.0.1:3002"]
+        );
+        assert_eq!(
+            app_candidates("http://127.0.0.1:11434"),
+            ["http://127.0.0.1:11434"]
+        );
+        assert_eq!(
+            llama_base("http://127.0.0.1:3002", 8099),
+            "http://127.0.0.1:8099"
+        );
+        assert_eq!(llama_base("http://[::1]:3002", 8099), "http://[::1]:8099");
+    }
+
+    #[test]
+    fn wake_ask_and_answer() {
+        let body = wake_body("some-model", "concat-1-2");
+        assert_eq!(body["model"], "some-model");
+        assert_eq!(body["tab"], "igen");
+        assert_eq!(body["free"], "keep");
+        assert_eq!(body["busy"], false);
+
+        assert!(parse_wake(&json!({ "ok": true, "enhanced": "words" })).is_ok());
+        let busy = parse_wake(&json!({ "status": "enhance_busy" })).expect_err("busy");
+        assert!(busy.contains("already running"));
+        let refused =
+            parse_wake(&json!({ "error": "That model is not downloaded yet." })).expect_err("no");
+        assert_eq!(refused, "That model is not downloaded yet.");
+        assert!(parse_wake(&json!({})).is_err());
     }
 
     #[test]
