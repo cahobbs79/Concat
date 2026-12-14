@@ -77,6 +77,8 @@ export struct AiCreateData {
     enhance-testing: bool,
     /// The prompt box being enhanced, or -1.
     enhancing: int,
+    /// A stop was asked; the enhance is landing.
+    enhance-stopping: bool,
     /// A box holds words from before its last enhance.
     enhance-undo-video: bool,
     enhance-undo-image: bool,
@@ -135,6 +137,7 @@ export global AiCreate {
     /// Enhance one prompt box: 0 video, 1 image, 2 description,
     /// 3 lyrics.
     callback enhance(box-index: int);
+    callback enhance-cancel();
     callback enhance-undo(box-index: int);
     callback enhance-detail-changed(index: int);
     callback enhance-address-edited(text: string);
@@ -564,6 +567,12 @@ component EnhanceRow inherits HorizontalLayout {
         glyph: Glyph.wand;
         enabled: AiCreate.data.enhancing < 0;
         clicked => { AiCreate.enhance(root.box-index); }
+    }
+    if AiCreate.data.enhancing == root.box-index: Button {
+        label: AiCreate.data.enhance-stopping
+            ? I18n.t("ai.stopping") : I18n.t("ai.cancel");
+        enabled: !AiCreate.data.enhance-stopping;
+        clicked => { AiCreate.enhance-cancel(); }
     }
     if root.can-undo: Button {
         label: I18n.t("ai.enhanceUndo");

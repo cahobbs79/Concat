@@ -45,6 +45,7 @@
   "ai.enhanceAddress": "Prompt enhancer address",
   "ai.enhanceAddressHint": "Start your master platform server and pick the model here - Enhance loads it. The usual address is http://127.0.0.1:8099. LM Studio, Ollama and other local model servers work too, with a model loaded.",
   "ai.enhanceBusy": "An enhance is already working. Wait for it to finish.",
+  "ai.enhanceCancelled": "Enhance cancelled. Your words are unchanged.",
   "ai.enhanceEmpty": "The enhancer came back with nothing. Your words are unchanged.",
   "ai.enhanceNote": "Enhance rewrites a prompt with a model on this machine. Start your master platform server, pick the model in Settings, and Enhance loads it. It shares the graphics card with ComfyUI: generating unloads the enhancer model first, and enhancing frees ComfyUI when the card is tight.",
   "ai.enhanceUndo": "Undo enhance",

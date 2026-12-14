@@ -63,6 +63,11 @@ impl AiCreatePane {
         let model = self.enhance_model.clone();
         let comfy_address = self.address.clone();
         self.enhancing = Some(box_);
+        self.enhance_stopping = false;
+        self.enhance_seq += 1;
+        let seq = self.enhance_seq;
+        self.enhance_cancel.store(false, Ordering::Relaxed);
+        let cancel = std::sync::Arc::clone(&self.enhance_cancel);
         self.message = t("ai.enhancing");
         self.message_error = false;
         spawn(
@@ -71,15 +76,19 @@ impl AiCreatePane {
                 // holding most of it, it unloads before the model
                 // loads. A running job is never interrupted.
                 Client::new(&comfy_address).free_for_enhance(&|| {
-                    on_ui(|studio, _, _| {
-                        studio.handle(Msg::AiCreate(AiMsg::EnhanceNote(t("ai.freeingComfy"))));
+                    on_ui(move |studio, _, _| {
+                        studio.handle(Msg::AiCreate(AiMsg::EnhanceNote(seq, t("ai.freeingComfy"))));
                     });
                 });
-                concat_host::prompt_enhance::Client::new(&address, &model).enhance(
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(concat_host::prompt_enhance::CANCELLED.to_owned());
+                }
+                concat_host::prompt_enhance::Client::new(&address, &model).enhance_cancellable(
                     kind,
                     detail,
                     &context,
                     &prompt,
+                    &cancel,
                     &|note| {
                         let words = match note {
                             concat_host::prompt_enhance::Note::LoadingModel => {
@@ -87,13 +96,17 @@ impl AiCreatePane {
                             }
                         };
                         on_ui(move |studio, _, _| {
-                            studio.handle(Msg::AiCreate(AiMsg::EnhanceNote(words)));
+                            studio.handle(Msg::AiCreate(AiMsg::EnhanceNote(seq, words)));
                         });
                     },
                 )
             },
             move |studio, _, _, result| {
-                studio.handle(Msg::AiCreate(AiMsg::EnhanceDone(box_, Box::new(result))));
+                studio.handle(Msg::AiCreate(AiMsg::EnhanceDone(
+                    seq,
+                    box_,
+                    Box::new(result),
+                )));
             },
         );
     }

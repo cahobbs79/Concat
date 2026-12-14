@@ -100,8 +100,12 @@ pub enum AiMsg {
     Enhance(i32),
     /// A word about the enhance under way, like ComfyUI freeing
     /// the graphics card for it.
-    EnhanceNote(String),
-    EnhanceDone(i32, Box<Result<String, String>>),
+    /// The enhance under way is stopped; its box keeps its words.
+    EnhanceCancel,
+    /// Notes and answers carry the enhance's number, so one that
+    /// was stopped can never overwrite a newer enhance's words.
+    EnhanceNote(u64, String),
+    EnhanceDone(u64, i32, Box<Result<String, String>>),
     /// The words a box held before enhancing, put back.
     EnhanceUndo(i32),
     EnhanceDetailChanged(i32),
@@ -185,6 +189,13 @@ pub struct AiCreatePane {
     pub enhance_models: Vec<(String, String)>,
     /// The prompt box being enhanced, while one is.
     pub enhancing: Option<i32>,
+    /// Set to stop the enhance under way; the worker sees it and
+    /// the box keeps its words.
+    pub enhance_cancel: Arc<AtomicBool>,
+    /// A stop was asked and the worker has not landed yet.
+    pub enhance_stopping: bool,
+    /// Which enhance is current, counted up at each start.
+    pub enhance_seq: u64,
     /// What each prompt box held before its last enhance, so the
     /// words can be put back: 0 video, 1 image, 2 description,
     /// 3 lyrics.
@@ -289,6 +300,9 @@ impl AiCreatePane {
             enhance_testing: false,
             enhance_models: Vec::new(),
             enhancing: None,
+            enhance_cancel: Arc::new(AtomicBool::new(false)),
+            enhance_stopping: false,
+            enhance_seq: 0,
             prompt_before: [None, None, None, None],
             placement: if prefs.placement >= 3 {
                 0
@@ -323,6 +337,11 @@ impl AiCreatePane {
     pub fn release_project(&mut self) {
         self.cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.enhance_cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.enhance_seq += 1;
+        self.enhancing = None;
+        self.enhance_stopping = false;
         self.running = false;
         self.pending = None;
         self.started = None;
@@ -575,6 +594,7 @@ impl AiCreatePane {
             enhance_connected: self.enhance_connected,
             enhance_testing: self.enhance_testing,
             enhancing: self.enhancing.unwrap_or(-1),
+            enhance_stopping: self.enhance_stopping,
             enhance_undo_video: self.prompt_before[0].is_some(),
             enhance_undo_image: self.prompt_before[1].is_some(),
             enhance_undo_music: self.prompt_before[2].is_some(),
@@ -835,14 +855,29 @@ impl AiCreatePane {
                 self.save_prefs(studio);
             }
             AiMsg::Enhance(box_) => self.enhance(box_),
-            AiMsg::EnhanceNote(words) => {
-                if self.enhancing.is_some() {
+            AiMsg::EnhanceCancel => {
+                if self.enhancing.is_some() && !self.enhance_stopping {
+                    self.enhance_cancel
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.enhance_stopping = true;
+                    self.message = t("ai.stopping");
+                    self.message_error = false;
+                }
+            }
+            AiMsg::EnhanceNote(seq, words) => {
+                if seq == self.enhance_seq && self.enhancing.is_some() && !self.enhance_stopping {
                     self.message = words;
                     self.message_error = false;
                 }
             }
-            AiMsg::EnhanceDone(box_, result) => {
+            AiMsg::EnhanceDone(seq, box_, result) => {
+                if seq != self.enhance_seq {
+                    // A stopped enhance landing late; a newer one
+                    // owns the page now.
+                    return;
+                }
                 self.enhancing = None;
+                self.enhance_stopping = false;
                 match *result {
                     Ok(words) if !words.trim().is_empty() => {
                         // The old words are kept, so Undo puts them
@@ -857,6 +892,12 @@ impl AiCreatePane {
                     Ok(_) => {
                         self.message = t("ai.enhanceEmpty");
                         self.message_error = true;
+                    }
+                    Err(error) if error == concat_host::prompt_enhance::CANCELLED => {
+                        // Stopped on purpose: the words are as
+                        // they were, and that is not a failure.
+                        self.message = t("ai.enhanceCancelled");
+                        self.message_error = false;
                     }
                     Err(error) => {
                         self.message = error;

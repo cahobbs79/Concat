@@ -35,6 +35,8 @@
 //! server; the model wakes on the first Enhance and swaps when a
 //! different one is picked.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -44,6 +46,11 @@ use crate::net::{self, Trust};
 /// Where the enhancer's model server listens unless the person says
 /// otherwise: the port the enhancer has always used on this machine.
 pub const DEFAULT_ADDRESS: &str = "http://127.0.0.1:8099";
+
+/// What an enhance the person stopped comes back as, so the page
+/// can say so plainly instead of as a failure. The box's words are
+/// untouched either way.
+pub const CANCELLED: &str = "Enhance cancelled.";
 
 /// Which prompt box is being enhanced, and so which recipe writes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -774,6 +781,19 @@ pub fn app_candidates(base: &str) -> Vec<String> {
     candidates
 }
 
+/// Where a stop ask goes, in order: the app servers that own the
+/// enhancer. Their cancel stops a running enhance for real - it
+/// kills the model process and frees the card, the same as
+/// cancelling on the platform page itself. A plain model server
+/// has no such door; there the ask simply goes unanswered and
+/// Concat stops waiting on its own side.
+pub fn cancel_attempts(base: &str) -> Vec<String> {
+    app_candidates(base)
+        .into_iter()
+        .map(|app| format!("{app}/enhancer/cancel"))
+        .collect()
+}
+
 /// The ask that loads a model on the app server. Its enhance door
 /// is the only one that loads, and it answers with its own recipes,
 /// so the ask is a short throwaway whose answer is thrown away;
@@ -848,6 +868,7 @@ pub enum Note {
 }
 
 /// A local model server, at the address the person gave.
+#[derive(Clone)]
 pub struct Client {
     base: String,
     model: String,
@@ -1083,6 +1104,20 @@ impl Client {
         }
     }
 
+    /// Tell the app server to stop enhancing, best effort with
+    /// short waits. The first door that takes the ask wins; no
+    /// answer at all is fine - Concat has already stopped waiting.
+    fn cancel_server(&self) {
+        for url in cancel_attempts(&self.base) {
+            if self
+                .try_post(&url, &json!({}), Duration::from_secs(2))
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
     /// One chat ask. A server that will not take the strict answer
     /// shape is asked again plainly, the words asking for JSON only -
     /// some local servers know only the plain shape.
@@ -1094,6 +1129,7 @@ impl Client {
         detail: Detail,
         schema: &Value,
         plain: &mut bool,
+        cancel: &AtomicBool,
     ) -> Result<String, String> {
         let url = format!("{base}/v1/chat/completions");
         let ask = |messages: &[Value], schema: Option<&Value>| {
@@ -1120,6 +1156,9 @@ impl Client {
                     *plain = true;
                 }
             }
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED.to_owned());
         }
         let mut messages = messages.to_vec();
         if let Some(last) = messages.last_mut()
@@ -1232,6 +1271,79 @@ impl Client {
         prompt: &str,
         note: &dyn Fn(Note),
     ) -> Result<String, String> {
+        self.enhance_inner(kind, detail, context, prompt, note, &AtomicBool::new(false))
+    }
+
+    /// [`Client::enhance`], stoppable: setting `cancel` ends the
+    /// wait promptly - during the model load, the ask itself, or
+    /// a fix-it retry - and tells the app server to stop too, so
+    /// its model process dies and the card frees. The blocking
+    /// ask runs on its own thread; a stopped enhance leaves that
+    /// thread to wind down on its own, and its answer, whenever
+    /// it lands, is thrown away here and never reaches the page.
+    pub fn enhance_cancellable(
+        &self,
+        kind: Kind,
+        detail: Detail,
+        context: &Context,
+        prompt: &str,
+        cancel: &Arc<AtomicBool>,
+        note: &dyn Fn(Note),
+    ) -> Result<String, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED.to_owned());
+        }
+        enum Word {
+            Note(Note),
+            Done(Result<String, String>),
+        }
+        let (send, hear) = mpsc::channel::<Word>();
+        let client = self.clone();
+        let context = *context;
+        let prompt = prompt.to_owned();
+        let flag = Arc::clone(cancel);
+        std::thread::spawn(move || {
+            let notes = send.clone();
+            let result = client.enhance_inner(
+                kind,
+                detail,
+                &context,
+                &prompt,
+                &|note| {
+                    let _ = notes.send(Word::Note(note));
+                },
+                &flag,
+            );
+            let _ = send.send(Word::Done(result));
+        });
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                self.cancel_server();
+                return Err(CANCELLED.to_owned());
+            }
+            match hear.recv_timeout(Duration::from_millis(100)) {
+                Ok(Word::Note(word)) => note(word),
+                Ok(Word::Done(result)) => return result,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("The enhancer stopped without answering. Try again.".to_owned());
+                }
+            }
+        }
+    }
+
+    fn enhance_inner(
+        &self,
+        kind: Kind,
+        detail: Detail,
+        context: &Context,
+        prompt: &str,
+        note: &dyn Fn(Note),
+        cancel: &AtomicBool,
+    ) -> Result<String, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED.to_owned());
+        }
         if prompt.trim().is_empty() {
             return Err("Write a prompt first, then enhance it.".to_owned());
         }
@@ -1248,6 +1360,9 @@ impl Client {
                     .as_ref()
                     .is_some_and(|(model, cpu)| model == &picked && !cpu);
                 if !loaded {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(CANCELLED.to_owned());
+                    }
                     note(Note::LoadingModel);
                     self.wake(&app, &picked)?;
                 }
@@ -1266,7 +1381,11 @@ impl Client {
         let mut best: Option<(usize, usize, String)> = None;
         let mut last_error = String::new();
         for _ in 0..3 {
-            let content = self.chat(&base, &model, &messages, detail, &shape, &mut plain)?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CANCELLED.to_owned());
+            }
+            let content =
+                self.chat(&base, &model, &messages, detail, &shape, &mut plain, cancel)?;
             let fields = match parse_fields(&content) {
                 Ok(fields) => fields,
                 Err(error) => {
@@ -1556,6 +1675,39 @@ mod tests {
             parse_wake(&json!({ "error": "That model is not downloaded yet." })).expect_err("no");
         assert_eq!(refused, "That model is not downloaded yet.");
         assert!(parse_wake(&json!({})).is_err());
+    }
+
+    #[test]
+    fn a_stopped_enhance_comes_back_cancelled_without_asking() {
+        // The flag is already set, so no server is ever asked: the
+        // address points nowhere and still the answer is instant.
+        let client = Client::new("http://127.0.0.1:9", "");
+        let cancel = Arc::new(AtomicBool::new(true));
+        let result = client.enhance_cancellable(
+            Kind::Image,
+            Detail::Lot,
+            &Context::default(),
+            "a cat",
+            &cancel,
+            &|_| {},
+        );
+        assert_eq!(result.unwrap_err(), CANCELLED);
+    }
+
+    #[test]
+    fn cancel_asks_the_app_servers_that_can_stop() {
+        assert_eq!(
+            cancel_attempts("http://127.0.0.1:8099"),
+            vec![
+                "http://127.0.0.1:8099/enhancer/cancel",
+                "http://127.0.0.1:3002/enhancer/cancel",
+                "http://127.0.0.1:3000/enhancer/cancel",
+            ]
+        );
+        assert_eq!(
+            cancel_attempts("http://127.0.0.1:3002"),
+            vec!["http://127.0.0.1:3002/enhancer/cancel"]
+        );
     }
 
     #[test]
