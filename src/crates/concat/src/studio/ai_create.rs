@@ -199,8 +199,7 @@ impl AiCreatePane {
         let model = self.enhance_model.clone();
         spawn(
             move || {
-                concat_host::prompt_enhance::Client::new(&address, &model)
-                    .remove_model_file(&model)
+                concat_host::prompt_enhance::Client::new(&address, &model).remove_model_file(&model)
             },
             |studio, _, _, result| {
                 studio.handle(Msg::AiCreate(AiMsg::EnhanceRemoved(Box::new(result))));
@@ -509,6 +508,7 @@ impl AiCreatePane {
                 let sidecar = serde_json::json!({
                     "kind": "upscale",
                     "source": source.name,
+                    "megapixels": self.upscale_mp,
                 })
                 .to_string();
                 (
@@ -548,6 +548,8 @@ impl AiCreatePane {
                 .as_ref()
                 .map(|source| source.path.clone())
                 .unwrap_or_default(),
+            source_size: self.upscale_source.as_ref().and_then(|source| source.size),
+            megapixels: self.upscale_mp,
         });
         let enhance_address = self.enhance_address.clone();
         let enhance_model = self.enhance_model.clone();
@@ -1027,5 +1029,215 @@ impl Studio {
         pane.save_prefs(self);
         self.ai = pane;
         self.notify(&t("ai.promptBack"), false);
+    }
+}
+
+/// A dropped picture as a slot holds it.
+fn dropped_source(path: std::path::PathBuf) -> AiSource {
+    AiSource {
+        name: path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        size: image::image_dimensions(&path).ok(),
+        from_video: false,
+        path,
+    }
+}
+
+impl Studio {
+    /// A drag from outside the window: over a picture slot it lights
+    /// the slot, dropped on one it fills it, and dropped anywhere
+    /// else it is the import it always was - with a picture out of a
+    /// browser downloaded first, since that arrives as a link or as
+    /// bytes, never as a file. Whether the window needs a redraw.
+    pub fn external_drop(&mut self, event: crate::platform::ExternalDrop) -> bool {
+        use crate::platform::ExternalDrop;
+        match event {
+            ExternalDrop::Hover(at) => self.ai.set_drop_hover(Some(at)),
+            ExternalDrop::Leave => self.ai.set_drop_hover(None),
+            ExternalDrop::Drop {
+                at,
+                files,
+                text,
+                html,
+                virtual_files,
+            } => {
+                self.ai.drop_slot = -1;
+                let urls = concat_host::web_image::urls_from_drop(text.as_deref(), html.as_deref());
+                if let Some(slot) = at.and_then(|at| self.ai.slot_at(at)) {
+                    self.fill_slot_from_drop(slot, files, urls, virtual_files);
+                } else if !files.is_empty() {
+                    // The import a folder drop always was.
+                    let to_library = self.sounds.shown
+                        && files.iter().all(|path| concat_host::sounds::is_sound(path));
+                    if self.on_start {
+                        self.handle(Msg::Start(crate::panes::start::StartMsg::Dropped(files)));
+                    } else if to_library {
+                        self.handle(Msg::Sounds(crate::panes::sounds::SoundsMsg::Import(files)));
+                    } else {
+                        self.handle(Msg::Media(crate::panes::media_bin::MediaMsg::Import(files)));
+                    }
+                } else if !urls.is_empty() || !virtual_files.is_empty() {
+                    self.web_pictures_to_bin(urls, virtual_files);
+                } else if text.is_some() || html.is_some() {
+                    self.notify(&t("ai.webDropNoPicture"), true);
+                }
+                true
+            }
+        }
+    }
+
+    /// Where a downloaded picture is kept: with the project, so the
+    /// bin's file is still there when the project reopens, or with
+    /// the app's own data on the launch screen, where the drop is
+    /// about to start a project around it.
+    fn web_picture_folder(&self) -> std::path::PathBuf {
+        match &self.session {
+            Some(session) => std::path::PathBuf::from(session.path()).join("web-images"),
+            None => self.host.dirs.data.join("web-images"),
+        }
+    }
+
+    /// A drop on a picture slot: folder pictures fill it at once,
+    /// several fill the slots after it in order, and a web picture
+    /// is downloaded into the slots left over.
+    fn fill_slot_from_drop(
+        &mut self,
+        slot: i32,
+        files: Vec<std::path::PathBuf>,
+        urls: Vec<String>,
+        virtual_files: Vec<(String, Vec<u8>)>,
+    ) {
+        // The slots this drop may fill, from the one aimed at on.
+        let targets: Vec<i32> = if slot >= 4 {
+            (slot..=5).collect()
+        } else {
+            (slot..=3).collect()
+        };
+        let mut targets = targets.into_iter();
+        let pictures: Vec<_> = files
+            .iter()
+            .filter(|path| concat_host::web_image::is_image_path(path))
+            .cloned()
+            .collect();
+        if !files.is_empty() && pictures.is_empty() && urls.is_empty() && virtual_files.is_empty() {
+            self.ai.message = t("ai.slotNeedsPicture");
+            self.ai.message_error = true;
+            return;
+        }
+        let mut filled = 0;
+        for path in pictures {
+            let Some(target) = targets.next() else { break };
+            if let Some(held) = self.ai.slot_mut(target) {
+                *held = Some(dropped_source(path));
+                filled += 1;
+            }
+        }
+        let left: Vec<i32> = targets.collect();
+        if filled > 0 {
+            self.ai.frame_ratio = None;
+            self.ai.message.clear();
+            self.ai.message_error = false;
+        }
+        if left.is_empty() || (urls.is_empty() && virtual_files.is_empty()) {
+            if filled == 0 {
+                self.ai.message = t("ai.webDropNoPicture");
+                self.ai.message_error = true;
+            }
+            return;
+        }
+        // The rest comes off the web, on a worker: the slot says so
+        // while it downloads, and a failure is said plainly.
+        self.ai.message = t("ai.downloadingPicture");
+        self.ai.message_error = false;
+        let folder = self.web_picture_folder();
+        let wanted = left.len();
+        spawn_long_in_project(
+            move || {
+                let mut paths = Vec::new();
+                let mut failure = None;
+                for (name, bytes) in &virtual_files {
+                    if paths.len() >= wanted {
+                        break;
+                    }
+                    match concat_host::web_image::save_virtual(name, bytes, &folder) {
+                        Ok(path) => paths.push(path),
+                        Err(error) => failure = failure.or(Some(error)),
+                    }
+                }
+                for url in &urls {
+                    if paths.len() >= wanted {
+                        break;
+                    }
+                    match concat_host::web_image::download(url, &folder) {
+                        Ok(path) => paths.push(path),
+                        Err(error) => failure = failure.or(Some(error)),
+                    }
+                }
+                (paths, failure)
+            },
+            move |studio, _, _, (paths, failure)| {
+                let mut filled = 0;
+                for (target, path) in left.into_iter().zip(paths) {
+                    if let Some(held) = studio.ai.slot_mut(target) {
+                        *held = Some(dropped_source(path));
+                        filled += 1;
+                    }
+                }
+                if filled > 0 {
+                    studio.ai.frame_ratio = None;
+                    studio.ai.message.clear();
+                    studio.ai.message_error = false;
+                } else if let Some(error) = failure {
+                    studio.ai.message = error;
+                    studio.ai.message_error = true;
+                }
+            },
+        );
+    }
+
+    /// A web picture dropped anywhere but a slot: downloaded, then
+    /// imported into the bin like a folder drop - or, on the launch
+    /// screen, starting the project a media drop starts.
+    fn web_pictures_to_bin(&mut self, urls: Vec<String>, virtual_files: Vec<(String, Vec<u8>)>) {
+        self.notify(&t("ai.downloadingPicture"), false);
+        let folder = self.web_picture_folder();
+        spawn_long(
+            move || {
+                let mut paths = Vec::new();
+                let mut failure = None;
+                for (name, bytes) in &virtual_files {
+                    match concat_host::web_image::save_virtual(name, bytes, &folder) {
+                        Ok(path) => paths.push(path),
+                        Err(error) => failure = failure.or(Some(error)),
+                    }
+                }
+                // Virtual bytes and a link are usually the same
+                // picture twice; the bytes are already here.
+                if paths.is_empty() {
+                    for url in &urls {
+                        match concat_host::web_image::download(url, &folder) {
+                            Ok(path) => paths.push(path),
+                            Err(error) => failure = failure.or(Some(error)),
+                        }
+                    }
+                }
+                (paths, failure)
+            },
+            |studio, _, _, (paths, failure)| {
+                if !paths.is_empty() {
+                    if studio.on_start {
+                        studio.handle(Msg::Start(crate::panes::start::StartMsg::Dropped(paths)));
+                    } else {
+                        studio.handle(Msg::Media(crate::panes::media_bin::MediaMsg::Import(paths)));
+                    }
+                } else if let Some(error) = failure {
+                    studio.notify(&error, true);
+                } else {
+                    studio.notify(&t("ai.webDropNoPicture"), true);
+                }
+            },
+        );
     }
 }

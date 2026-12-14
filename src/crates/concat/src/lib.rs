@@ -64,6 +64,10 @@ mod sysinfo;
 /// Native Wayland file drops, which winit does not report; see the module.
 #[cfg(target_os = "linux")]
 mod wayland_drop;
+/// The window's own OLE drop target on Windows, which reports where a
+/// drag is and what a browser drag carries; see the module.
+#[cfg(windows)]
+mod windows_drop;
 /// Elsewhere the listener is a name that starts nothing, so platform.rs
 /// reads the same on every desktop.
 #[cfg(not(target_os = "linux"))]
@@ -344,30 +348,13 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     // dropped file gets the same probe, the same failure notice, and the
     // same "no project open yet" no-op that a picked one does.
     let gpu = platform::select_backend(
-        |paths| {
+        |event| {
             Shell::with(|shell, app| {
-                {
-                    let mut studio = shell.studio.borrow_mut();
-                    // Sound files dropped while the library shows its
-                    // Audio page go into the user's own sounds, as its
-                    // Import would take them; anything else, or the page
-                    // not up, into the project's bin.
-                    let to_library = studio.sounds.shown
-                        && !paths.is_empty()
-                        && paths.iter().all(|path| concat_host::sounds::is_sound(path));
-                    if studio.on_start {
-                        // On the launch screen there is no project to
-                        // import into: a dropped project opens, and media
-                        // starts one.
-                        studio.handle(Msg::Start(StartMsg::Dropped(paths)));
-                    } else if to_library {
-                        studio.handle(Msg::Sounds(SoundsMsg::Import(paths)));
-                    } else {
-                        studio.handle(Msg::Media(MediaMsg::Import(paths)));
-                    }
+                let changed = shell.studio.borrow_mut().external_drop(event);
+                if changed {
+                    shell.studio.borrow_mut().refresh_art();
+                    shell.studio.borrow().publish(&app, &shell.models);
                 }
-                shell.studio.borrow_mut().refresh_art();
-                shell.studio.borrow().publish(&app, &shell.models);
             });
         },
         // A press anywhere but the field being typed into takes the focus
@@ -2903,6 +2890,22 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         page.on_slot_bin(on_window!(|state, slot: i32, index: i32| {
             state.handle(Msg::AiCreate(AiMsg::SlotBin(slot, index)));
         }));
+        page.on_slot_drop_media(on_window!(|state, slot: i32, payload: SharedString| {
+            state.handle(Msg::AiCreate(AiMsg::SlotDropMedia(
+                slot,
+                payload.to_string(),
+            )));
+        }));
+        // No publish: a rectangle reported is not a change to draw,
+        // and publishing from inside layout would ask for layout.
+        page.on_slot_rect(|slot: i32, x: f32, y: f32, width: f32, height: f32| {
+            Shell::with(|shell, _| {
+                shell
+                    .studio
+                    .borrow_mut()
+                    .handle(Msg::AiCreate(AiMsg::SlotRect(slot, x, y, width, height)));
+            });
+        });
         page.on_slot_frame(on_window!(|state, slot: i32| {
             state.handle(Msg::AiCreate(AiMsg::SlotFrame(slot)));
         }));

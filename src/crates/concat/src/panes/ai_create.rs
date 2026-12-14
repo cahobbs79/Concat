@@ -135,6 +135,11 @@ pub enum AiMsg {
     /// The file itself is picked in lib.rs, which owns the dialogs.
     SlotFilePicked(i32, PathBuf),
     SlotBin(i32, i32),
+    /// A bin card dropped on the slot, by the payload it carries.
+    SlotDropMedia(i32, String),
+    /// Where a slot sits in the window, as Slint lays it out, so an
+    /// outside drag can be aimed at it.
+    SlotRect(i32, f32, f32, f32, f32),
     SlotFrame(i32),
     SlotFrameGrabbed(i32, Box<Result<AiSource, String>>),
     SlotClear(i32),
@@ -172,6 +177,11 @@ pub struct AiCreatePane {
     pub references: [Option<AiSource>; 4],
     pub first_frame: Option<AiSource>,
     pub last_frame: Option<AiSource>,
+    /// Where each slot sits in the window, reported by Slint as it
+    /// lays the page out: what an outside drag is aimed with.
+    pub slot_rects: [Option<(f32, f32, f32, f32)>; 6],
+    /// The slot an outside drag is over, lit while it is.
+    pub drop_slot: i32,
     pub image_prompt: String,
     pub image_model: String,
     pub image_loras: Vec<LoraChoice>,
@@ -218,6 +228,8 @@ pub struct AiCreatePane {
     pub seed_random: bool,
     pub seed_text: String,
     pub upscale_source: Option<AiSource>,
+    /// The most an upscale may come out at, in megapixels.
+    pub upscale_mp: f64,
     /// The clip an upscale was asked from, which it may swap into.
     pub upscale_clip: Option<String>,
     /// What ComfyUI said it has.
@@ -290,6 +302,8 @@ impl AiCreatePane {
             references: [None, None, None, None],
             first_frame: None,
             last_frame: None,
+            slot_rects: [None; 6],
+            drop_slot: -1,
             image_prompt: prefs.image_prompt.clone(),
             image_model: prefs.image_model.clone(),
             image_loras: loras_of(&prefs.image_loras),
@@ -328,6 +342,11 @@ impl AiCreatePane {
             seed_random: true,
             seed_text: String::new(),
             upscale_source: None,
+            upscale_mp: if prefs.upscale_megapixels > 0.0 {
+                prefs.upscale_megapixels.clamp(0.5, 2.0)
+            } else {
+                1.0
+            },
             upscale_clip: None,
             models: Vec::new(),
             loras: Vec::new(),
@@ -401,6 +420,7 @@ impl AiCreatePane {
             enhance_model: self.enhance_model.clone(),
             enhance_detail: self.enhance_detail,
             enhance_look: self.enhance_look,
+            upscale_megapixels: self.upscale_mp,
             placement: self.placement,
         };
         studio.prefs.save(&studio.host.dirs);
@@ -422,6 +442,35 @@ impl AiCreatePane {
             5 => Some(&mut self.last_frame),
             _ => None,
         }
+    }
+
+    /// The slot a window point is over, while the video page is up:
+    /// references in reference mode, the frames in frames mode. The
+    /// rectangles are Slint's, reported as the page lays out; a stale
+    /// one from a hidden mode is never asked about.
+    pub fn slot_at(&self, at: (f32, f32)) -> Option<i32> {
+        if !self.page_open || self.tab != 0 {
+            return None;
+        }
+        let slots: &[i32] = if self.video_frames {
+            &[4, 5]
+        } else {
+            &[0, 1, 2, 3]
+        };
+        slots.iter().copied().find(|slot| {
+            self.slot_rects[*slot as usize].is_some_and(|(x, y, width, height)| {
+                at.0 >= x && at.0 < x + width && at.1 >= y && at.1 < y + height
+            })
+        })
+    }
+
+    /// An outside drag moved: light the slot under it, if any.
+    /// Whether the lit slot changed, so the window redraws once.
+    pub fn set_drop_hover(&mut self, at: Option<(f32, f32)>) -> bool {
+        let slot = at.and_then(|at| self.slot_at(at)).unwrap_or(-1);
+        let changed = slot != self.drop_slot;
+        self.drop_slot = slot;
+        changed
     }
 
     /// The bin's pictures, in bin order: what the slot pickers list.
@@ -629,7 +678,20 @@ impl AiCreatePane {
                 .unwrap_or_default()
                 .into(),
             upscale_can_swap: self.upscale_clip.is_some(),
+            upscale_mp: self.upscale_mp as f32,
+            upscale_size: match self.upscale_source.as_ref().and_then(|source| source.size) {
+                Some(size) => {
+                    let (width, height) = comfy::upscale_output_size(size, self.upscale_mp);
+                    format!(
+                        "{} \u{d7} {} \u{2192} {width} \u{d7} {height}",
+                        size.0, size.1
+                    )
+                }
+                None => String::new(),
+            }
+            .into(),
             running: self.running,
+            drop_slot: self.drop_slot,
             page_open: self.page_open,
             progress: self.progress,
             stage: self.stage.as_str().into(),
@@ -848,6 +910,8 @@ impl AiCreatePane {
                 if value.is_finite() {
                     if tab == 1 {
                         self.image_mp = f64::from(value).clamp(0.5, 1.5);
+                    } else if tab == 3 {
+                        self.upscale_mp = f64::from(value).clamp(0.5, 2.0);
                     } else {
                         self.video_mp = f64::from(value).clamp(0.5, 1.0);
                     }
@@ -1069,6 +1133,41 @@ impl AiCreatePane {
                     *held = Some(source);
                 }
                 self.message.clear();
+            }
+            AiMsg::SlotRect(slot, x, y, width, height) => {
+                if let Some(rect) = self.slot_rects.get_mut(slot.max(0) as usize) {
+                    *rect = Some((x, y, width, height));
+                }
+            }
+            AiMsg::SlotDropMedia(slot, payload) => {
+                // A bin card, by the id its payload names. Only a
+                // picture fills a slot; anything else is said plainly.
+                let id = payload.strip_prefix("media:").unwrap_or_default();
+                let found = doc_view::bin(studio.doc())
+                    .find(|(held, _)| held.to_string() == id)
+                    .map(|(_, item)| (item.kind, item.name.clone(), item.path.clone(), item.size));
+                match found {
+                    Some((MediaKind::Image, name, path, size)) => {
+                        self.frame_ratio = None;
+                        if let Some(held) = self.slot_mut(slot) {
+                            *held = Some(AiSource {
+                                path: PathBuf::from(path),
+                                name,
+                                size: size.map(|size| (size.width.get(), size.height.get())),
+                                from_video: false,
+                            });
+                        }
+                        self.message.clear();
+                    }
+                    Some(_) => {
+                        self.message = t("ai.slotNeedsPicture");
+                        self.message_error = true;
+                    }
+                    None => {
+                        self.message = t("ai.clipGone");
+                        self.message_error = true;
+                    }
+                }
             }
             AiMsg::SlotFrame(slot) => self.grab_frame(slot, studio),
             AiMsg::SlotFrameGrabbed(slot, result) => match *result {

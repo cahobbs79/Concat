@@ -228,6 +228,41 @@ pub struct ImageRequest {
 pub struct UpscaleRequest {
     /// The file, on this disk.
     pub source: PathBuf,
+    /// The source's size, when the window knows it; probed here
+    /// when it does not, so the cap below can be kept.
+    pub source_size: Option<(u32, u32)>,
+    /// The most the result may be, in decimal megapixels: the
+    /// workflow doubles the source, and the frames are scaled down
+    /// first when that would pass this, so the card is not asked
+    /// for more than the person allowed.
+    pub megapixels: f64,
+}
+
+/// The size an upscale comes out at: twice the source, unless that
+/// passes the megapixel cap, when it is scaled down to the cap
+/// keeping the shape. Even sides, and never over the cap.
+pub fn upscale_output_size(source: (u32, u32), megapixels: f64) -> (u32, u32) {
+    let natural = (
+        source.0.saturating_mul(2).max(2),
+        source.1.saturating_mul(2).max(2),
+    );
+    let cap = megapixels.max(0.01) * 1_000_000.0;
+    if f64::from(natural.0) * f64::from(natural.1) <= cap {
+        return natural;
+    }
+    let scale = (cap / (f64::from(natural.0) * f64::from(natural.1))).sqrt();
+    let even_down = |side: u32| ((f64::from(side) * scale / 2.0).floor() * 2.0).max(2.0) as u32;
+    let (mut width, mut height) = (even_down(natural.0), even_down(natural.1));
+    while f64::from(width) * f64::from(height) > cap {
+        if width >= height && width > 2 {
+            width -= 2;
+        } else if height > 2 {
+            height -= 2;
+        } else {
+            break;
+        }
+    }
+    (width, height)
 }
 
 /// A song to make. The description is the sound of it - genre, tempo,
@@ -609,15 +644,44 @@ pub fn image_workflow(request: &ImageRequest) -> Value {
     Value::Object(workflow)
 }
 
-/// The upscale workflow, filled with the uploaded video's name. Only
-/// that one input moves; the rest is the template's, sound and frame
-/// rate passing through it.
-pub fn upscale_workflow(uploaded: &str) -> Value {
+/// The upscale workflow, filled with the uploaded video's name.
+/// The template doubles the source; when that would pass the
+/// megapixel cap, the frames are scaled down first - one
+/// ImageScale between the video's frames and everything that reads
+/// them - so the result lands at or under the cap and the card is
+/// never asked for the full doubling. Sound and frame rate pass
+/// through untouched either way.
+pub fn upscale_workflow(uploaded: &str, source_size: Option<(u32, u32)>, megapixels: f64) -> Value {
     let mut workflow = template(UPSCALE_TEMPLATE);
     if let Some(node) = inputs(&mut workflow, "1") {
         node.insert("file".into(), json!(uploaded));
         // The export's own preview field, not an input the API takes.
         node.remove("video-preview");
+    }
+    if let Some(source) = source_size {
+        let (width, height) = upscale_output_size(source, megapixels);
+        if (width, height) != (source.0.saturating_mul(2), source.1.saturating_mul(2)) {
+            // Half the capped result: the workflow doubles what it
+            // is handed.
+            workflow.insert(
+                "ai-upscale-size".into(),
+                json!({
+                    "class_type": "ImageScale",
+                    "inputs": {
+                        "image": ["108:2", 0],
+                        "upscale_method": "lanczos",
+                        "width": (width / 2).max(2),
+                        "height": (height / 2).max(2),
+                        "crop": "disabled",
+                    },
+                }),
+            );
+            for node in ["108:5", "108:104"] {
+                if let Some(inputs) = inputs(&mut workflow, node) {
+                    inputs.insert("images".into(), json!(["ai-upscale-size", 0]));
+                }
+            }
+        }
     }
     Value::Object(workflow)
 }
@@ -1560,7 +1624,21 @@ impl Client {
             fraction: 0.01,
         });
         let uploaded = self.upload(&request.source, "vup")?;
-        self.run(upscale_workflow(&uploaded), folder, cancel, progress)
+        // The cap needs the source's size; the window usually
+        // knows it, and the file itself is asked when it does not.
+        let source_size = request.source_size.or_else(|| {
+            crate::media::probe(&request.source.to_string_lossy())
+                .ok()
+                .and_then(|summary| summary.video)
+                .map(|video| (video.width, video.height))
+                .filter(|(width, height)| *width > 0 && *height > 0)
+        });
+        self.run(
+            upscale_workflow(&uploaded, source_size, request.megapixels),
+            folder,
+            cancel,
+            progress,
+        )
     }
 }
 
@@ -1966,9 +2044,54 @@ mod tests {
         assert_eq!(workflow["61"]["inputs"]["strength_model"], 0.0);
         assert_eq!(workflow["55"]["inputs"]["model"], json!(["61", 0]));
 
-        let workflow = upscale_workflow("clip.mp4");
+        let workflow = upscale_workflow("clip.mp4", Some((640, 360)), 1.0);
         assert_eq!(workflow["1"]["inputs"]["file"], "clip.mp4");
         assert!(workflow["1"]["inputs"].get("video-preview").is_none());
+        // 1280x720 is under the cap: no scaling node is added.
+        assert!(workflow.get("ai-upscale-size").is_none());
+
+        // 1920x1080 doubled is over 1 MP: the frames are scaled so
+        // the doubling lands at or under it.
+        let workflow = upscale_workflow("clip.mp4", Some((1920, 1080)), 1.0);
+        let scale = &workflow["ai-upscale-size"]["inputs"];
+        let (width, height) = (
+            scale["width"].as_u64().unwrap() as u32,
+            scale["height"].as_u64().unwrap() as u32,
+        );
+        assert!((width * 2) as u64 * (height * 2) as u64 <= 1_000_000);
+        assert_eq!(
+            workflow["108:5"]["inputs"]["images"],
+            json!(["ai-upscale-size", 0])
+        );
+        assert_eq!(
+            workflow["108:104"]["inputs"]["images"],
+            json!(["ai-upscale-size", 0])
+        );
+    }
+
+    #[test]
+    fn upscale_output_stays_under_the_cap() {
+        // Under the cap doubled, the doubling stands.
+        assert_eq!(upscale_output_size((640, 360), 1.0), (1280, 720));
+        assert_eq!(upscale_output_size((1280, 720), 4.0), (2560, 1440));
+        // Over it, scaled down keeping the shape, even, under.
+        for (source, cap) in [
+            ((1920, 1080), 1.0),
+            ((1920, 1080), 0.5),
+            ((1080, 1920), 1.0),
+            ((3840, 2160), 2.0),
+            ((719, 1281), 1.0),
+        ] {
+            let (width, height) = upscale_output_size(source, cap);
+            assert_eq!(width % 2, 0, "{source:?} at {cap}");
+            assert_eq!(height % 2, 0, "{source:?} at {cap}");
+            assert!(
+                f64::from(width) * f64::from(height) <= cap * 1_000_000.0,
+                "{source:?} at {cap} gave {width}x{height}"
+            );
+            let shape = f64::from(source.0) / f64::from(source.1);
+            assert!((f64::from(width) / f64::from(height) - shape).abs() < 0.02);
+        }
     }
 
     #[test]

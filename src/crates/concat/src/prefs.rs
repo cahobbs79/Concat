@@ -652,6 +652,9 @@ pub struct AiPrefs {
     pub enhance_detail: usize,
     /// Whether Enhance looks at the pictures in the slots.
     pub enhance_look: bool,
+    /// The most an upscale may come out at, in megapixels, so the
+    /// doubling does not ask the card for more than was allowed.
+    pub upscale_megapixels: f64,
     /// Where a made file lands: 0 the bin, 1 inserted at the playhead,
     /// 2 on a new track at the playhead, 3 swapped into the clip an
     /// upscale was asked from.
@@ -670,10 +673,7 @@ impl Default for AiPrefs {
             tab: 0,
             video_prompt: String::new(),
             video_model: "".to_owned(),
-            video_loras: vec![
-                lora("H3_Motion_BoosterV2.safetensors", 0.5),
-                lora("", 0.2),
-            ],
+            video_loras: vec![lora("H3_Motion_BoosterV2.safetensors", 0.5), lora("", 0.2)],
             video_frames: false,
             video_ratio: 0,
             video_megapixels: 0.8,
@@ -697,6 +697,7 @@ impl Default for AiPrefs {
             enhance_model: String::new(),
             enhance_detail: 1,
             enhance_look: true,
+            upscale_megapixels: 1.0,
             placement: 0,
         }
     }

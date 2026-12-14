@@ -14,6 +14,7 @@ import { Glyph, Icon } from "../icons.slint";
 import { Button, Field, Progress } from "../primitives/modal.slint";
 import { SegmentedControl } from "../primitives/segmented-control.slint";
 import { Rail, SearchField, Switch } from "../inspector/controls.slint";
+import { Payload } from "../util.slint";
 
 /// One LoRA row: the file, how hard it pulls, and whether it is in.
 export struct AiLoraData {
@@ -96,7 +97,13 @@ export struct AiCreateData {
     seed: string,
     upscale-source: string,
     upscale-can-swap: bool,
+    /// The most the upscale may come out at, in megapixels.
+    upscale-mp: float,
+    /// "1920 × 1080 → 1332 × 750", when the source's size is known.
+    upscale-size: string,
     running: bool,
+    /// The slot an outside drag is over, lit while it is; -1 none.
+    drop-slot: int,
     /// The AI Create page is up, so the floating progress stays away.
     page-open: bool,
     progress: float,
@@ -160,6 +167,10 @@ export global AiCreate {
     /// Slots 0 to 3 are the references, 4 the first frame, 5 the last.
     callback slot-file(slot: int);
     callback slot-bin(slot: int, index: int);
+    /// A bin card dropped on the slot, by its drag payload.
+    callback slot-drop-media(slot: int, payload: string);
+    /// Where a slot sits in the window, for aiming an outside drag.
+    callback slot-rect(slot: int, x: float, y: float, width: float, height: float);
     callback slot-frame(slot: int);
     callback slot-clear(slot: int);
     callback upscale-file();
@@ -449,12 +460,24 @@ component LoraRows inherits VerticalLayout {
 }
 
 /// A picture slot: what is in it, and the ways to fill it - from the
-/// bin, from a file, or the frame the playhead is parked on.
+/// bin, from a file, the frame the playhead is parked on, or a
+/// picture dropped on it, from a folder, the bin, or the web.
 component SlotRow inherits HorizontalLayout {
     in property <int> slot;
     in property <string> label;
     in property <AiSlotData> data;
     spacing: 6px;
+
+    // Where the slot sits, told to Rust as it moves, so a drag from
+    // outside the window can be aimed at it and light it up.
+    function report-rect() {
+        AiCreate.slot-rect(root.slot, root.absolute-position.x / 1px,
+            root.absolute-position.y / 1px, root.width / 1px, root.height / 1px);
+    }
+    init => { root.report-rect(); }
+    changed width => { root.report-rect(); }
+    changed height => { root.report-rect(); }
+    changed absolute-position => { root.report-rect(); }
 
     Text {
         width: 92px;
@@ -469,18 +492,35 @@ component SlotRow inherits HorizontalLayout {
         horizontal-stretch: 1;
         height: Theme.h;
         border-radius: Theme.r;
-        background: Theme.field;
-        border-width: 1px;
-        border-color: Theme.line;
+        // Lit while a drag from outside, or a bin card, is over it.
+        background: AiCreate.data.drop-slot == root.slot || landing.has-drag
+            ? Theme.accent-soft : Theme.field;
+        border-width: AiCreate.data.drop-slot == root.slot || landing.has-drag ? 2px : 1px;
+        border-color: AiCreate.data.drop-slot == root.slot || landing.has-drag
+            ? Theme.accent : Theme.line;
         Text {
             x: 8px;
             width: parent.width - 16px;
             height: parent.height;
-            text: root.data.filled ? root.data.name : I18n.t("ai.slotEmpty");
+            text: root.data.filled ? root.data.name : I18n.t("ai.slotDropHint");
             color: root.data.filled ? Theme.fg : Theme.fg-dim;
             font-size: Theme.fs;
             vertical-alignment: center;
             overflow: elide;
+        }
+        // A bin card dropped here fills the slot. A drag from
+        // another application carries no payload this tree can read;
+        // Rust hears about that one from the window itself.
+        landing := DropArea {
+            width: parent.width;
+            height: parent.height;
+            can-drop(event) => {
+                return Payload.text(event.data) != "" ? DragAction.copy : DragAction.none;
+            }
+            dropped(event) => {
+                AiCreate.slot-drop-media(root.slot, Payload.text(event.data));
+                return DragAction.copy;
+            }
         }
     }
 
@@ -951,6 +991,27 @@ export component AiCreatePage inherits VerticalLayout {
             Button {
                 label: I18n.t("ai.fromFile");
                 clicked => { AiCreate.upscale-file(); }
+            }
+        }
+        Row {
+            label: I18n.t("ai.size");
+            Rail {
+                horizontal-stretch: 1;
+                value: AiCreate.data.upscale-mp;
+                minimum: 0.5;
+                maximum: 2.0;
+                step: 0.05;
+                default-value: 1.0;
+                changed(value) => { AiCreate.mp-changed(3, value); }
+            }
+            Text {
+                width: 210px;
+                text: (Math.round(AiCreate.data.upscale-mp * 100) / 100) + " MP"
+                    + (AiCreate.data.upscale-size == ""
+                        ? "" : " · " + AiCreate.data.upscale-size);
+                color: Theme.fg-muted;
+                font-size: Theme.fs;
+                vertical-alignment: center;
             }
         }
         Text {

@@ -13,7 +13,9 @@
 //! macOS, Windows and X11, and not on Wayland, where the window listens for
 //! the drop itself; see [`crate::wayland_drop`].
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use slint::PlatformError;
 use slint::winit_030::winit::event::{ElementState, MouseButton, WindowEvent};
@@ -22,6 +24,29 @@ use slint::winit_030::winit::window::{Window as WinitWindow, WindowId};
 use slint::winit_030::{CustomApplicationHandler, EventResult};
 
 use crate::gpu::Gpu;
+
+/// A drag from outside the window, as it crosses and as it lands.
+/// Positions are logical pixels of the window. On Windows the window's
+/// own drop target reports all of it (see `crate::windows_drop`);
+/// elsewhere winit reports the paths, and the position is where the
+/// pointer was last seen - which is where a drop lands, near enough
+/// to aim a picture at a slot.
+pub enum ExternalDrop {
+    /// The drag is over the window at this point.
+    Hover((f32, f32)),
+    /// The drag left, or was let go somewhere else.
+    Leave,
+    /// The drag landed. A folder drop fills `files`; a picture out
+    /// of a browser fills some of the rest - a URL in `text`, an
+    /// `<img>` in `html`, the picture itself among `virtual_files`.
+    Drop {
+        at: Option<(f32, f32)>,
+        files: Vec<PathBuf>,
+        text: Option<String>,
+        html: Option<String>,
+        virtual_files: Vec<(String, Vec<u8>)>,
+    },
+}
 
 /// The interface scale the person chose, as a percent of the display's
 /// own; 0 follows the display. See [`apply_ui_scale`].
@@ -123,7 +148,18 @@ fn reapply_ui_scale(delay: std::time::Duration) {
 /// matching arrow while it is there.
 struct DropHandler {
     pending: Vec<PathBuf>,
-    on_dropped: Box<dyn Fn(Vec<PathBuf>)>,
+    on_dropped: Rc<dyn Fn(ExternalDrop)>,
+    /// The window's scale, shared with the Windows drop target so it
+    /// can turn a screen point into a logical one.
+    scale: Rc<Cell<f32>>,
+    /// The Windows drop target, once the window is up and it is on
+    /// it; kept alive here, taken off in `exiting`.
+    #[cfg(windows)]
+    ole: Option<windows::Win32::System::Ole::IDropTarget>,
+    #[cfg(windows)]
+    ole_hwnd: isize,
+    #[cfg(windows)]
+    ole_tried: bool,
     /// Paths a Wayland drop delivered, from the listener's thread.
     arrived: std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
     /// The Wayland listener, once the window is up and is a Wayland one;
@@ -192,14 +228,21 @@ fn edge_cursor(edge: ResizeDirection) -> CursorIcon {
 
 impl DropHandler {
     fn new(
-        on_dropped: impl Fn(Vec<PathBuf>) + 'static,
+        on_dropped: impl Fn(ExternalDrop) + 'static,
         on_pressed_away: impl Fn() + 'static,
         on_focused: impl Fn() + 'static,
         on_exiting: impl Fn() + 'static,
     ) -> Self {
         Self {
             pending: Vec::new(),
-            on_dropped: Box::new(on_dropped),
+            on_dropped: Rc::new(on_dropped),
+            scale: Rc::new(Cell::new(1.0)),
+            #[cfg(windows)]
+            ole: None,
+            #[cfg(windows)]
+            ole_hwnd: 0,
+            #[cfg(windows)]
+            ole_tried: false,
             arrived: Default::default(),
             wayland: None,
             wayland_tried: false,
@@ -261,6 +304,29 @@ impl CustomApplicationHandler for DropHandler {
             self.wayland_tried = true;
             self.wayland = listen_for_wayland_drops(window, &self.arrived);
         }
+        if let Some(window) = slint_window {
+            self.scale.set(window.scale_factor());
+        }
+        // The window's own drop target, in winit's place, once the
+        // window is up: it is what reports where a drag is and what
+        // a browser drag carries.
+        #[cfg(windows)]
+        if !self.ole_tried
+            && let Some(window) = winit_window
+        {
+            self.ole_tried = true;
+            use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = window.window_handle()
+                && let RawWindowHandle::Win32(handle) = handle.as_raw()
+            {
+                self.ole_hwnd = handle.hwnd.get();
+                self.ole = crate::windows_drop::install(
+                    self.ole_hwnd,
+                    Rc::clone(&self.scale),
+                    Rc::clone(&self.on_dropped),
+                );
+            }
+        }
         // Safe start's two signs that the launch got its window: Slint
         // draws the frame as it handles this redraw, and a person presses
         // only what they can see. Before the match, whose arms may return.
@@ -281,6 +347,14 @@ impl CustomApplicationHandler for DropHandler {
         match event {
             WindowEvent::ScaleFactorChanged { .. } => reapply_ui_scale(std::time::Duration::ZERO),
             WindowEvent::DroppedFile(path) => self.pending.push(path.clone()),
+            // Off Windows winit says a file is over the window and
+            // not where; the pointer's last place is the aim.
+            WindowEvent::HoveredFile(_) => {
+                if let Some(at) = self.cursor {
+                    (self.on_dropped)(ExternalDrop::Hover(at));
+                }
+            }
+            WindowEvent::HoveredFileCancelled => (self.on_dropped)(ExternalDrop::Leave),
             // Back at the front, after Explorer or the file manager: what a
             // dropped file is to an import, a return is to a look for one
             // that went away while the window was open.
@@ -348,7 +422,13 @@ impl CustomApplicationHandler for DropHandler {
             self.pending.append(&mut arrived);
         }
         if !self.pending.is_empty() {
-            (self.on_dropped)(std::mem::take(&mut self.pending));
+            (self.on_dropped)(ExternalDrop::Drop {
+                at: self.cursor,
+                files: std::mem::take(&mut self.pending),
+                text: None,
+                html: None,
+                virtual_files: Vec::new(),
+            });
         }
         EventResult::Propagate
     }
@@ -356,6 +436,10 @@ impl CustomApplicationHandler for DropHandler {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) -> EventResult {
         // Before winit closes its display, which the listener reads.
         self.wayland = None;
+        #[cfg(windows)]
+        if self.ole.take().is_some() {
+            crate::windows_drop::uninstall(self.ole_hwnd);
+        }
         (self.on_exiting)();
         EventResult::Propagate
     }
@@ -420,7 +504,7 @@ pub fn no_graphics_driver() -> bool {
 /// anything is built on top of it; see [`DropHandler`]. `on_focused` fires
 /// the same way each time the window is brought back to the front.
 pub fn select_backend(
-    on_files_dropped: impl Fn(Vec<PathBuf>) + 'static,
+    on_files_dropped: impl Fn(ExternalDrop) + 'static,
     on_pressed_away: impl Fn() + 'static,
     on_focused: impl Fn() + 'static,
     on_exiting: impl Fn() + 'static,

@@ -1184,6 +1184,8 @@ dependencies = [
  "wayland-backend",
  "wayland-client",
  "wgpu",
+ "windows",
+ "windows-core",
  "winresource",
 ]
 
