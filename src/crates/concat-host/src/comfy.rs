@@ -254,6 +254,12 @@ pub struct MusicRequest {
 /// whole run that is, as far as anyone can tell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
+    /// The enhancer's model is being unloaded, so the generation
+    /// gets the whole graphics card.
+    FreeingModel,
+    /// The model server would not unload; the run goes ahead
+    /// anyway, and may be slow or short of room.
+    ModelKept,
     /// The pictures are going to ComfyUI.
     Uploading,
     /// Queued, or the model is loading.
@@ -275,6 +281,51 @@ pub struct Progress {
     pub stage: Stage,
     /// 0 to 1, and never backwards.
     pub fraction: f32,
+}
+
+/// How asking ComfyUI to make room for the enhancer went. The
+/// enhance goes ahead either way; this only decides what the page
+/// says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FreeOutcome {
+    /// ComfyUI unloaded its models; the card is the enhancer's.
+    Freed,
+    /// Free VRAM already looks like room for both.
+    RoomEnough,
+    /// A job is running or queued, so nothing was touched.
+    Busy,
+    /// ComfyUI would not free; the enhance may be slow.
+    Kept,
+    /// ComfyUI did not answer, so it holds nothing to free.
+    Unreachable,
+}
+
+/// Free and total VRAM of the first device ComfyUI reports.
+pub fn vram(stats: &Value) -> Option<(u64, u64)> {
+    let device = stats.get("devices")?.as_array()?.first()?;
+    let free = device.get("vram_free")?.as_u64()?;
+    let total = device.get("vram_total")?.as_u64()?;
+    Some((free, total))
+}
+
+/// Whether free VRAM is too tight to load a local model beside
+/// what ComfyUI holds. The model's size is not known here, so the
+/// line is a plain one: under about 9 GiB free - a mid-size model,
+/// its context and working room - or under three fifths of a
+/// smaller card.
+pub fn needs_free(free: u64, total: u64) -> bool {
+    const ROOM: u64 = 9 * 1024 * 1024 * 1024;
+    free < ROOM.min(total * 3 / 5)
+}
+
+/// Whether ComfyUI has a job running or waiting.
+pub fn queue_busy(queue: &Value) -> bool {
+    ["queue_running", "queue_pending"].iter().any(|key| {
+        queue
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|jobs| !jobs.is_empty())
+    })
 }
 
 /// A file a run made, brought back to this disk.
@@ -908,6 +959,54 @@ impl Client {
         } else {
             format!("ComfyUI {version} answered.")
         })
+    }
+
+    /// Make room on the graphics card for the enhancer's model:
+    /// when ComfyUI is idle and free VRAM looks too tight for a
+    /// local model beside whatever ComfyUI holds, ask it to unload
+    /// and wait a little for the memory to come back. A running or
+    /// queued job is never interrupted, room enough is left alone
+    /// (the next generation stays fast), and an unreachable ComfyUI
+    /// holds nothing to free. Best effort throughout.
+    pub fn free_for_enhance(&self, freeing: &dyn Fn()) -> FreeOutcome {
+        let Ok(stats) = self.get_json("/system_stats") else {
+            return FreeOutcome::Unreachable;
+        };
+        let Some((free, total)) = vram(&stats) else {
+            return FreeOutcome::RoomEnough;
+        };
+        if !needs_free(free, total) {
+            return FreeOutcome::RoomEnough;
+        }
+        match self.get_json("/queue") {
+            Ok(queue) if queue_busy(&queue) => return FreeOutcome::Busy,
+            Ok(_) => {}
+            Err(_) => return FreeOutcome::Unreachable,
+        }
+        freeing();
+        let body = json!({ "unload_models": true, "free_memory": true }).to_string();
+        let freed = net::post_json(
+            &format!("{}/free", self.base),
+            CONNECT,
+            Duration::from_secs(10),
+            Trust::System,
+            &|request| request,
+            &body,
+        )
+        .is_ok();
+        if !freed {
+            return FreeOutcome::Kept;
+        }
+        // The memory comes back over a moment, not at once.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(400));
+            match self.get_json("/system_stats").ok().and_then(|s| vram(&s)) {
+                Some((free, total)) if needs_free(free, total) => {}
+                _ => break,
+            }
+        }
+        FreeOutcome::Freed
     }
 
     /// The diffusion models, LoRAs and checkpoints ComfyUI has, each
@@ -1964,6 +2063,32 @@ mod tests {
         assert_eq!(nearest_ratio(1000, 1000), 0);
         assert_eq!(nearest_ratio(2560, 1080), 7);
         assert_eq!(nearest_ratio(0, 0), 0);
+    }
+
+    #[test]
+    fn freeing_for_enhance_reads_vram_and_queue() {
+        let gib = 1024 * 1024 * 1024;
+        let stats = json!({ "devices": [{ "vram_free": 2 * gib, "vram_total": 24 * gib }] });
+        assert_eq!(vram(&stats), Some((2 * gib, 24 * gib)));
+        assert!(vram(&json!({})).is_none());
+        // A big card with a generation model resident: free.
+        assert!(needs_free(2 * gib, 24 * gib));
+        // Room for a model beside ComfyUI: leave it loaded.
+        assert!(!needs_free(12 * gib, 24 * gib));
+        // A smaller card is judged by its own size.
+        assert!(needs_free(4 * gib, 8 * gib));
+        assert!(!needs_free(6 * gib, 8 * gib));
+
+        assert!(queue_busy(
+            &json!({ "queue_running": [[1]], "queue_pending": [] })
+        ));
+        assert!(queue_busy(
+            &json!({ "queue_running": [], "queue_pending": [[1]] })
+        ));
+        assert!(!queue_busy(
+            &json!({ "queue_running": [], "queue_pending": [] })
+        ));
+        assert!(!queue_busy(&json!({})));
     }
 
     #[test]

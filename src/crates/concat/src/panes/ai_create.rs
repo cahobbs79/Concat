@@ -98,6 +98,9 @@ pub enum AiMsg {
     /// Enhance one prompt box with the local model: 0 video,
     /// 1 image, 2 music description, 3 lyrics.
     Enhance(i32),
+    /// A word about the enhance under way, like ComfyUI freeing
+    /// the graphics card for it.
+    EnhanceNote(String),
     EnhanceDone(i32, Box<Result<String, String>>),
     /// The words a box held before enhancing, put back.
     EnhanceUndo(i32),
@@ -809,6 +812,12 @@ impl AiCreatePane {
                 self.save_prefs(studio);
             }
             AiMsg::Enhance(box_) => self.enhance(box_),
+            AiMsg::EnhanceNote(words) => {
+                if self.enhancing.is_some() {
+                    self.message = words;
+                    self.message_error = false;
+                }
+            }
             AiMsg::EnhanceDone(box_, result) => {
                 self.enhancing = None;
                 match *result {
@@ -978,6 +987,8 @@ impl AiCreatePane {
                 if self.running {
                     self.progress = self.progress.max(progress.fraction);
                     let words = match progress.stage {
+                        Stage::FreeingModel => t("ai.stageFreeingModel"),
+                        Stage::ModelKept => t("ai.stageModelKept"),
                         Stage::Uploading => t("ai.stageUploading"),
                         Stage::Loading => t("ai.stageLoading"),
                         Stage::Encoding => t("ai.stageEncoding"),

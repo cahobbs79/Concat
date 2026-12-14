@@ -16,10 +16,12 @@
 //! video prompt is assembled here, not by the model, so its sections
 //! always stand.
 //!
-//! One honest note the page repeats: the enhancer model and ComfyUI
-//! share the graphics card. Enhancing while a generation runs can be
-//! slow, or fail for room; nothing here unloads anything to make
-//! space - that stays the person's call.
+//! The enhancer model and ComfyUI share the graphics card, one
+//! tenant at a time: before a generation queues, the model server
+//! is asked to unload (see `Client::unload`), and before an enhance
+//! ComfyUI is asked to free its models when the card is tight (see
+//! the ComfyUI client's `free_for_enhance`). Both are best effort -
+//! a server that will not unload never blocks the work.
 
 use std::time::Duration;
 
@@ -595,6 +597,89 @@ const CONNECT: Duration = Duration::from_secs(3);
 /// A model writing a full prompt on this machine gets its time.
 const ANSWER: Duration = Duration::from_secs(600);
 
+/// How asking the model server to unload went. Generation goes
+/// ahead either way; this only decides what the page says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unload {
+    /// A server took the ask: the card is ComfyUI's now.
+    Done,
+    /// A server answered, but none would unload - a plain
+    /// llama.cpp server has no unload to ask for.
+    Unsupported,
+    /// Nothing answered at all, so nothing is holding the card
+    /// from that side, or it is not running.
+    Unreachable,
+}
+
+/// The unload asks to try, in order, as (address, body): the app
+/// servers' own unload doors first, then Ollama's keep-alive zero.
+/// LM Studio is asked separately, since its unload names a loaded
+/// instance the server must list first.
+///
+/// The default address is llama.cpp's server itself (the enhancer
+/// port), which cannot unload; the apps that own that process
+/// listen beside it, so their doors are tried on their ports.
+pub fn unload_attempts(base: &str, model: &str) -> Vec<(String, Value)> {
+    let mut attempts = vec![
+        (format!("{base}/enhancer/unload"), json!({})),
+        (format!("{base}/api/unload"), json!({})),
+    ];
+    if let Some(host) = llama_host(base) {
+        for (port, path) in [
+            (3002, "/enhancer/unload"),
+            (3000, "/enhancer/unload"),
+            (3002, "/api/unload"),
+            (3001, "/api/unload"),
+        ] {
+            attempts.push((format!("http://{host}:{port}{path}"), json!({})));
+        }
+    }
+    if !model.trim().is_empty() {
+        attempts.push((
+            format!("{base}/api/generate"),
+            json!({ "model": model.trim(), "keep_alive": 0 }),
+        ));
+    }
+    attempts
+}
+
+/// The host of a llama.cpp server address on this machine - its
+/// enhancer or chat port - whose owning app can unload it.
+fn llama_host(base: &str) -> Option<String> {
+    let rest = base.strip_prefix("http://")?;
+    let (host, port) = rest.rsplit_once(':')?;
+    if !matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+        return None;
+    }
+    matches!(port, "8099" | "8100").then(|| host.to_owned())
+}
+
+/// LM Studio's loaded instances, from its model list: the names
+/// its unload door wants.
+pub fn loaded_instances(body: &Value) -> Vec<String> {
+    body.get("models")
+        .and_then(Value::as_array)
+        .map(|models| {
+            models
+                .iter()
+                .flat_map(|model| {
+                    model
+                        .get("loaded_instances")
+                        .and_then(Value::as_array)
+                        .map(|instances| {
+                            instances
+                                .iter()
+                                .filter_map(|instance| instance.get("id").and_then(Value::as_str))
+                                .map(str::to_owned)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// A local model server, at the address the person gave.
 pub struct Client {
     base: String,
@@ -685,6 +770,72 @@ impl Client {
             1 => format!("The model server answered, with {} loaded.", names[0]),
             count => format!("The model server answered, with {count} models listed."),
         })
+    }
+
+    /// Ask the model server to unload its model, so a ComfyUI
+    /// generation gets the whole card. Best effort with short
+    /// waits: the first door that takes the ask wins, and no
+    /// outcome here blocks the generation.
+    pub fn unload(&self) -> Unload {
+        let mut answered = false;
+        for (url, body) in unload_attempts(&self.base, &self.model) {
+            // The app servers wait for the model process to be
+            // gone before answering; the other doors are quick.
+            let wait = if url.ends_with("/unload") {
+                Duration::from_secs(20)
+            } else {
+                Duration::from_secs(5)
+            };
+            match self.try_post(&url, &body, wait) {
+                Ok(()) => return Unload::Done,
+                Err(true) => answered = true,
+                Err(false) => {}
+            }
+        }
+        // LM Studio: list what is loaded, unload each instance.
+        if let Ok(body) = self.get_json("/api/v0/models") {
+            answered = true;
+            let instances = loaded_instances(&body);
+            let mut unloaded = !instances.is_empty();
+            for instance in &instances {
+                let ask = json!({ "instance_id": instance });
+                if self
+                    .try_post(
+                        &format!("{}/api/v0/models/unload", self.base),
+                        &ask,
+                        Duration::from_secs(10),
+                    )
+                    .is_err()
+                {
+                    unloaded = false;
+                }
+            }
+            if unloaded {
+                return Unload::Done;
+            }
+        }
+        if answered {
+            Unload::Unsupported
+        } else {
+            Unload::Unreachable
+        }
+    }
+
+    /// One best-effort POST. Ok is a 2xx answer; Err(true) is an
+    /// answer that refused; Err(false) is no answer at all.
+    fn try_post(&self, url: &str, body: &Value, wait: Duration) -> Result<(), bool> {
+        let text = body.to_string();
+        match net::post_json(
+            url,
+            Duration::from_secs(1),
+            wait,
+            Trust::System,
+            &|request| request,
+            &text,
+        ) {
+            Ok(_) => Ok(()),
+            Err(failure) => Err(matches!(failure.error, ureq::Error::Status(..))),
+        }
     }
 
     /// One chat ask. A server that will not take the strict answer
@@ -974,5 +1125,45 @@ mod tests {
         assert!(body.get("response_format").is_none());
         assert_eq!(normalize("127.0.0.1:1234/v1/"), "http://127.0.0.1:1234");
         assert_eq!(normalize(""), DEFAULT_ADDRESS);
+    }
+
+    #[test]
+    fn unload_asks_the_apps_that_can_unload() {
+        // The default enhancer port is llama.cpp itself: its owning
+        // apps' doors are tried beside it.
+        let attempts = unload_attempts(DEFAULT_ADDRESS, "");
+        let urls: Vec<&str> = attempts.iter().map(|(url, _)| url.as_str()).collect();
+        assert_eq!(urls[0], "http://127.0.0.1:8099/enhancer/unload");
+        assert!(urls.contains(&"http://127.0.0.1:3002/enhancer/unload"));
+        assert!(urls.contains(&"http://127.0.0.1:3000/enhancer/unload"));
+        assert!(urls.contains(&"http://127.0.0.1:3001/api/unload"));
+        // No model named, so no Ollama ask.
+        assert!(!urls.iter().any(|url| url.ends_with("/api/generate")));
+
+        // A named model on another address: its own doors, then
+        // Ollama's keep-alive zero, and no sibling ports guessed.
+        let attempts = unload_attempts("http://127.0.0.1:11434", "some-model");
+        assert_eq!(attempts.len(), 3);
+        assert_eq!(attempts[2].0, "http://127.0.0.1:11434/api/generate");
+        assert_eq!(attempts[2].1["keep_alive"], 0);
+        assert_eq!(attempts[2].1["model"], "some-model");
+
+        // A far-off llama port is not this machine's to unload.
+        assert!(llama_host("http://192.168.1.5:8099").is_none());
+        assert_eq!(
+            llama_host("http://localhost:8100").as_deref(),
+            Some("localhost")
+        );
+    }
+
+    #[test]
+    fn lm_studio_instances_are_listed_for_unload() {
+        let body = json!({ "models": [
+            { "key": "a", "loaded_instances": [{ "id": "a" }, { "id": "a:2" }] },
+            { "key": "b", "loaded_instances": [] },
+            { "key": "c" },
+        ]});
+        assert_eq!(loaded_instances(&body), ["a", "a:2"]);
+        assert!(loaded_instances(&json!({})).is_empty());
     }
 }

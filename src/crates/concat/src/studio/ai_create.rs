@@ -61,11 +61,20 @@ impl AiCreatePane {
         let detail = concat_host::prompt_enhance::Detail::of(self.enhance_detail);
         let address = self.enhance_address.clone();
         let model = self.enhance_model.clone();
+        let comfy_address = self.address.clone();
         self.enhancing = Some(box_);
         self.message = t("ai.enhancing");
         self.message_error = false;
         spawn(
             move || {
+                // One tenant on the card: if ComfyUI is idle and
+                // holding most of it, it unloads before the model
+                // loads. A running job is never interrupted.
+                Client::new(&comfy_address).free_for_enhance(&|| {
+                    on_ui(|studio, _, _| {
+                        studio.handle(Msg::AiCreate(AiMsg::EnhanceNote(t("ai.freeingComfy"))));
+                    });
+                });
                 concat_host::prompt_enhance::Client::new(&address, &model)
                     .enhance(kind, detail, &context, &prompt)
             },
@@ -434,6 +443,8 @@ impl AiCreatePane {
                 .map(|source| source.path.clone())
                 .unwrap_or_default(),
         });
+        let enhance_address = self.enhance_address.clone();
+        let enhance_model = self.enhance_model.clone();
         let epoch = crate::host::project_epoch();
         spawn_long_in_project(
             move || {
@@ -443,6 +454,25 @@ impl AiCreatePane {
                         studio.handle(Msg::AiCreate(AiMsg::Progress(progress)));
                     });
                 };
+                // One tenant on the card: the enhancer's model
+                // unloads before the generation queues. Best
+                // effort - a server that will not unload is said
+                // plainly and the run goes ahead anyway.
+                if !enhance_address.trim().is_empty() {
+                    report(comfy::Progress {
+                        stage: comfy::Stage::FreeingModel,
+                        fraction: 0.0,
+                    });
+                    let outcome =
+                        concat_host::prompt_enhance::Client::new(&enhance_address, &enhance_model)
+                            .unload();
+                    if outcome == concat_host::prompt_enhance::Unload::Unsupported {
+                        report(comfy::Progress {
+                            stage: comfy::Stage::ModelKept,
+                            fraction: 0.0,
+                        });
+                    }
+                }
                 let made = if let Some(request) = &video {
                     client.make_video(request, &folder, &cancel, &mut report)
                 } else if let Some(request) = &image {
