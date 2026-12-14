@@ -18,13 +18,93 @@ use crate::panes::Msg;
 use crate::panes::ai_create::{AiCreatePane, AiMsg, AiPending, AiSource};
 
 impl AiCreatePane {
-    /// The model and LoRA lists, asked of ComfyUI on a worker.
+    /// The model, LoRA and checkpoint lists, asked of ComfyUI on a
+    /// worker.
     pub fn ask_lists(&mut self) {
         let address = self.address.clone();
         spawn(
             move || Client::new(&address).lists(),
-            |studio, _, _, (models, loras)| {
-                studio.handle(Msg::AiCreate(AiMsg::Lists(models, loras)));
+            |studio, _, _, (models, loras, checkpoints)| {
+                studio.handle(Msg::AiCreate(AiMsg::Lists(models, loras, checkpoints)));
+            },
+        );
+    }
+
+    /// One prompt box's words, enhanced by the local model server on
+    /// a worker. The box keeps its words until the answer lands; a
+    /// failure changes nothing.
+    pub fn enhance(&mut self, box_: i32) {
+        if self.enhancing.is_some() {
+            self.message = t("ai.enhanceBusy");
+            self.message_error = true;
+            return;
+        }
+        let prompt = self.prompt_of(box_).to_owned();
+        if prompt.trim().is_empty() {
+            self.message = t("ai.writePromptFirst");
+            self.message_error = true;
+            return;
+        }
+        let kind = match box_ {
+            1 => concat_host::prompt_enhance::Kind::Image,
+            2 => concat_host::prompt_enhance::Kind::Music,
+            3 => concat_host::prompt_enhance::Kind::Lyrics,
+            _ => concat_host::prompt_enhance::Kind::Video,
+        };
+        let context = concat_host::prompt_enhance::Context {
+            seconds: comfy::DURATIONS[self.video_seconds.min(5)],
+            frames: self.video_frames,
+            references: self.references.iter().flatten().count(),
+            has_first: self.first_frame.is_some(),
+            has_last: self.last_frame.is_some(),
+        };
+        let detail = concat_host::prompt_enhance::Detail::of(self.enhance_detail);
+        let address = self.enhance_address.clone();
+        let model = self.enhance_model.clone();
+        self.enhancing = Some(box_);
+        self.message = t("ai.enhancing");
+        self.message_error = false;
+        spawn(
+            move || {
+                concat_host::prompt_enhance::Client::new(&address, &model)
+                    .enhance(kind, detail, &context, &prompt)
+            },
+            move |studio, _, _, result| {
+                studio.handle(Msg::AiCreate(AiMsg::EnhanceDone(box_, Box::new(result))));
+            },
+        );
+    }
+
+    /// Whether the enhancer's model server answers at the address
+    /// typed.
+    pub fn test_enhancer(&mut self) {
+        if self.enhance_testing {
+            return;
+        }
+        self.enhance_testing = true;
+        self.enhance_connection = t("ai.testingWords");
+        let address = self.enhance_address.clone();
+        let model = self.enhance_model.clone();
+        spawn(
+            move || concat_host::prompt_enhance::Client::new(&address, &model).test(),
+            |studio, _, _, result| {
+                studio.handle(Msg::AiCreate(AiMsg::EnhanceTested(Box::new(result))));
+            },
+        );
+    }
+
+    /// The models the enhancer server lists, for its picker.
+    pub fn ask_enhance_models(&mut self) {
+        let address = self.enhance_address.clone();
+        let model = self.enhance_model.clone();
+        spawn(
+            move || {
+                concat_host::prompt_enhance::Client::new(&address, &model)
+                    .models()
+                    .unwrap_or_default()
+            },
+            |studio, _, _, models| {
+                studio.handle(Msg::AiCreate(AiMsg::EnhanceModels(models)));
             },
         );
     }
@@ -67,6 +147,9 @@ impl AiCreatePane {
             return;
         };
         let (width, height) = studio.output_size();
+        // From this frame, the project's shape governs the video
+        // until a shape button is actually pressed.
+        self.frame_ratio = Some((width, height));
         let frame = doc_view::sequence(studio.doc()).map(|sequence| sequence.frame.clone());
         let (color_space, canvas) =
             frame.map_or((concat_export::ColorSpace::Sdr, [0, 0, 0, 255]), |f| {
@@ -144,7 +227,7 @@ impl AiCreatePane {
             return;
         };
         let tab = self.tab;
-        let placement = if tab == 2 && self.placement == 3 && self.upscale_clip.is_some() {
+        let placement = if tab == 3 && self.placement == 3 && self.upscale_clip.is_some() {
             3
         } else {
             self.placement.min(2)
@@ -194,7 +277,7 @@ impl AiCreatePane {
 
         let folder = project_dir.join("ai");
         let address = self.address.clone();
-        let (prompt, source_name, sidecar, video, image) = match tab {
+        let (prompt, source_name, sidecar, video, image, music) = match tab {
             0 => {
                 if self.video_prompt.trim().is_empty() {
                     self.message = t("ai.writePromptFirst");
@@ -222,7 +305,14 @@ impl AiCreatePane {
                     "seed": request.seed,
                 })
                 .to_string();
-                (request.prompt.clone(), None, sidecar, Some(request), None)
+                (
+                    request.prompt.clone(),
+                    None,
+                    sidecar,
+                    Some(request),
+                    None,
+                    None,
+                )
             }
             1 => {
                 if self.image_prompt.trim().is_empty() {
@@ -248,7 +338,52 @@ impl AiCreatePane {
                     "seed": request.seed,
                 })
                 .to_string();
-                (request.prompt.clone(), None, sidecar, None, Some(request))
+                (
+                    request.prompt.clone(),
+                    None,
+                    sidecar,
+                    None,
+                    Some(request),
+                    None,
+                )
+            }
+            2 => {
+                if self.music_description.trim().is_empty() {
+                    self.message = t("ai.describeSongFirst");
+                    self.message_error = true;
+                    return;
+                }
+                if self.music_model.trim().is_empty() {
+                    self.message = t("ai.pickModelFirst");
+                    self.message_error = true;
+                    return;
+                }
+                if self.music_description.chars().count() + self.music_lyrics.chars().count()
+                    > comfy::MUSIC_CHAR_LIMIT
+                {
+                    self.message = t("ai.musicTooLong");
+                    self.message_error = true;
+                    return;
+                }
+                let request = self.music_request();
+                let sidecar = serde_json::json!({
+                    "kind": "music",
+                    "prompt": request.description,
+                    "lyrics": request.lyrics,
+                    "model": request.model,
+                    "seconds": request.seconds,
+                    "style": self.music_style,
+                    "seed": request.seed,
+                })
+                .to_string();
+                (
+                    request.description.clone(),
+                    None,
+                    sidecar,
+                    None,
+                    None,
+                    Some(request),
+                )
             }
             _ => {
                 let Some(source) = self.upscale_source.clone() else {
@@ -265,6 +400,7 @@ impl AiCreatePane {
                     String::new(),
                     Some(source.name.clone()),
                     sidecar,
+                    None,
                     None,
                     None,
                 )
@@ -291,7 +427,7 @@ impl AiCreatePane {
         self.message_error = false;
         self.started = Some(Instant::now());
 
-        let upscale = (tab == 2).then(|| comfy::UpscaleRequest {
+        let upscale = (tab == 3).then(|| comfy::UpscaleRequest {
             source: self
                 .upscale_source
                 .as_ref()
@@ -311,6 +447,8 @@ impl AiCreatePane {
                     client.make_video(request, &folder, &cancel, &mut report)
                 } else if let Some(request) = &image {
                     client.make_image(request, &folder, &cancel, &mut report)
+                } else if let Some(request) = &music {
+                    client.make_music(request, &folder, &cancel, &mut report)
                 } else if let Some(request) = &upscale {
                     client.upscale_video(request, &folder, &cancel, &mut report)
                 } else {
@@ -402,7 +540,7 @@ impl AiCreatePane {
             };
             let mut media = summary.to_new_media();
             media.origin = Some(MediaOrigin::Ai);
-            if pending.tab == 2
+            if pending.tab == 3
                 && let Some(source) = &pending.source_name
             {
                 media.name = format!("{source} (upscaled)");
@@ -525,7 +663,7 @@ impl AiCreatePane {
 impl Studio {
     /// The AI Create page, turned to in the Library, on `tab`.
     pub fn open_ai(&mut self, tab: usize) {
-        self.ai.tab = tab.min(2);
+        self.ai.tab = tab.min(3);
         self.ai_jump += 1;
         if !self.ai.lists_asked {
             self.ai.lists_asked = true;
@@ -565,7 +703,7 @@ impl Studio {
         });
         self.ai.upscale_clip = Some(id.to_owned());
         self.ai.placement = 3;
-        self.open_ai(2);
+        self.open_ai(3);
     }
 
     /// A bin video as the upscale source.
@@ -590,7 +728,7 @@ impl Studio {
         if self.ai.placement == 3 {
             self.ai.placement = 0;
         }
-        self.open_ai(2);
+        self.open_ai(3);
     }
 
     /// A bin picture into a slot.
@@ -605,6 +743,7 @@ impl Studio {
             self.notify(&t("ai.onlyPictureSlots"), true);
             return;
         }
+        self.ai.frame_ratio = None;
         if slot >= 4 {
             self.ai.video_frames = true;
         } else {
@@ -696,6 +835,7 @@ impl Studio {
                     self.ai.video_model = model.to_owned();
                 }
                 self.ai.video_loras = loras(&ask);
+                self.ai.frame_ratio = None;
                 self.ai.video_frames = ask
                     .get("frames")
                     .and_then(|frames| frames.as_bool())
@@ -716,6 +856,31 @@ impl Studio {
                     self.ai.video_steps = usize::from(steps > 2);
                 }
                 self.open_ai(0);
+            }
+            Some("music") => {
+                self.ai.music_description = ask
+                    .get("prompt")
+                    .and_then(|prompt| prompt.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                self.ai.music_lyrics = ask
+                    .get("lyrics")
+                    .and_then(|lyrics| lyrics.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                if let Some(model) = ask.get("model").and_then(|model| model.as_str()) {
+                    self.ai.music_model = model.to_owned();
+                }
+                if let Some(seconds) = ask.get("seconds").and_then(|seconds| seconds.as_u64()) {
+                    self.ai.music_seconds = comfy::MUSIC_DURATIONS
+                        .iter()
+                        .position(|held| u64::from(*held) == seconds)
+                        .unwrap_or(1);
+                }
+                if let Some(style) = ask.get("style").and_then(|style| style.as_str()) {
+                    self.ai.music_style = style.to_owned();
+                }
+                self.open_ai(2);
             }
             _ => {
                 self.notify(&t("ai.noPromptKept"), true);

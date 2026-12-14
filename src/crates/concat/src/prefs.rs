@@ -603,7 +603,8 @@ impl Default for AiLoraPrefs {
 pub struct AiPrefs {
     /// Where ComfyUI listens.
     pub address: String,
-    /// Which generator the page opens on: 0 video, 1 image, 2 upscale.
+    /// Which generator the page opens on: 0 video, 1 image, 2 music,
+    /// 3 upscale.
     pub tab: usize,
     /// The video prompt as last typed.
     pub video_prompt: String,
@@ -631,6 +632,24 @@ pub struct AiPrefs {
     pub image_ratio: usize,
     /// The picture's area in megapixels.
     pub image_megapixels: f64,
+    /// The song description as last typed.
+    pub music_description: String,
+    /// The lyrics as last typed; empty is an instrumental.
+    pub music_lyrics: String,
+    /// The music checkpoint file, picked once from ComfyUI's list.
+    pub music_model: String,
+    /// The longest the song may be, in seconds: 30 to 600.
+    pub music_seconds: u32,
+    /// The style last picked, by name; its words live in the
+    /// description box, which stays editable either way.
+    pub music_style: String,
+    /// Where the prompt enhancer's model server listens on this
+    /// machine. The usual address is the enhancer's own.
+    pub enhance_address: String,
+    /// The enhancer model name, when the server wants one named.
+    pub enhance_model: String,
+    /// How much enhancing adds: 0 a little, 1 a lot, 2 maximum.
+    pub enhance_detail: usize,
     /// Where a made file lands: 0 the bin, 1 inserted at the playhead,
     /// 2 on a new track at the playhead, 3 swapped into the clip an
     /// upscale was asked from.
@@ -667,6 +686,14 @@ impl Default for AiPrefs {
             ],
             image_ratio: 0,
             image_megapixels: 1.0,
+            music_description: String::new(),
+            music_lyrics: String::new(),
+            music_model: String::new(),
+            music_seconds: 60,
+            music_style: String::new(),
+            enhance_address: concat_host::prompt_enhance::DEFAULT_ADDRESS.to_owned(),
+            enhance_model: String::new(),
+            enhance_detail: 1,
             placement: 0,
         }
     }

@@ -30,7 +30,7 @@ export struct AiSlotData {
 
 /// The whole page as Rust tells it.
 export struct AiCreateData {
-    /// 0 video, 1 picture, 2 upscale.
+    /// 0 video, 1 picture, 2 music, 3 upscale.
     tab: int,
     address: string,
     /// The connection's word: empty until tested, then what answered.
@@ -42,6 +42,9 @@ export struct AiCreateData {
     /// First/last frames rather than references.
     video-frames: bool,
     video-ratio: int,
+    /// The shape is the project's, from a timeline frame, until a
+    /// shape button is pressed.
+    video-ratio-project: bool,
     video-mp: float,
     /// A row of 3, 5, 8, 10, 12, 15 seconds.
     video-seconds: int,
@@ -56,6 +59,29 @@ export struct AiCreateData {
     image-size: string,
     /// 0 the bin, 1 inserted at the playhead, 2 a new track there,
     /// 3 swapped into the clip an upscale was asked from.
+    music-description: string,
+    music-lyrics: string,
+    music-model: string,
+    /// A row of 30s, 1, 2, 3, 4, 5, 10 minutes.
+    music-seconds: int,
+    music-style: string,
+    /// "123 of 4,096 characters…", counted by Rust.
+    music-count: string,
+    music-too-long: bool,
+    enhance-address: string,
+    enhance-model: string,
+    /// 0 a little, 1 a lot, 2 maximum.
+    enhance-detail: int,
+    enhance-connection: string,
+    enhance-connected: bool,
+    enhance-testing: bool,
+    /// The prompt box being enhanced, or -1.
+    enhancing: int,
+    /// A box holds words from before its last enhance.
+    enhance-undo-video: bool,
+    enhance-undo-image: bool,
+    enhance-undo-music: bool,
+    enhance-undo-lyrics: bool,
     placement: int,
     seed-random: bool,
     seed: string,
@@ -90,7 +116,8 @@ export global AiCreate {
     callback address-edited(text: string);
     callback test-connection();
     callback refresh-lists();
-    /// kind 0 models, 1 LoRAs.
+    /// kind 0 models, 1 LoRAs, 2 checkpoints, 3 music styles,
+    /// 4 enhancer models.
     callback search(kind: int, query: string);
     callback prompt-edited(tab: int, text: string);
     callback model-picked(tab: int, name: string);
@@ -103,6 +130,16 @@ export global AiCreate {
     callback ratio-changed(tab: int, index: int);
     callback mp-changed(tab: int, value: float);
     callback seconds-changed(index: int);
+    callback music-style-picked(name: string);
+    callback music-seconds-changed(index: int);
+    /// Enhance one prompt box: 0 video, 1 image, 2 description,
+    /// 3 lyrics.
+    callback enhance(box-index: int);
+    callback enhance-undo(box-index: int);
+    callback enhance-detail-changed(index: int);
+    callback enhance-address-edited(text: string);
+    callback enhance-model-picked(name: string);
+    callback enhance-test();
     callback steps-changed(index: int);
     callback placement-changed(index: int);
     callback seed-random-changed(random: bool);
@@ -121,9 +158,10 @@ export global AiCreate {
 /// A model or LoRA name, picked from ComfyUI's own list, searched as it
 /// is typed into. A name the list does not have can still be used as
 /// typed: the list is what ComfyUI said, not the law.
-component NamePicker inherits Rectangle {
+export component NamePicker inherits Rectangle {
     in property <string> value;
-    /// 0 models, 1 LoRAs.
+    /// 0 models, 1 LoRAs, 2 checkpoints, 3 music styles,
+    /// 4 enhancer models.
     in property <int> kind;
     callback picked(name: string);
 
@@ -271,7 +309,10 @@ component PromptBox inherits Rectangle {
 
     property <string> draft;
     changed value => {
-        if (!input.has-focus) {
+        // Typing echoes back the same words, so a value that differs
+        // from the draft came from outside - an enhance, a reuse -
+        // and is shown even while the box has the caret.
+        if (root.value != root.draft) {
             root.draft = root.value;
         }
     }
@@ -509,6 +550,29 @@ component SlotRow inherits HorizontalLayout {
     }
 }
 
+/// The Enhance button under a prompt box, and the way back to the
+/// words it replaced. Enhancing asks the model server on this
+/// machine; the box keeps its words until the answer lands.
+component EnhanceRow inherits HorizontalLayout {
+    in property <int> box-index;
+    in property <bool> can-undo;
+    spacing: 8px;
+
+    Button {
+        label: AiCreate.data.enhancing == root.box-index
+            ? I18n.t("ai.enhancing") : I18n.t("ai.enhance");
+        glyph: Glyph.wand;
+        enabled: AiCreate.data.enhancing < 0;
+        clicked => { AiCreate.enhance(root.box-index); }
+    }
+    if root.can-undo: Button {
+        label: I18n.t("ai.enhanceUndo");
+        glyph: Glyph.reset;
+        clicked => { AiCreate.enhance-undo(root.box-index); }
+    }
+    Rectangle { horizontal-stretch: 1; }
+}
+
 /// The page itself.
 export component AiCreatePage inherits VerticalLayout {
     padding: Theme.pad;
@@ -519,7 +583,7 @@ export component AiCreatePage inherits VerticalLayout {
 
     SegmentedControl {
         tabs: true;
-        options: [I18n.t("ai.video"), I18n.t("ai.image"), I18n.t("ai.upscale")];
+        options: [I18n.t("ai.video"), I18n.t("ai.image"), I18n.t("ai.music"), I18n.t("ai.upscale")];
         current: AiCreate.data.tab;
         changed(index) => { AiCreate.tab-changed(index); }
     }
@@ -554,6 +618,23 @@ export component AiCreatePage inherits VerticalLayout {
         wrap: word-wrap;
     }
 
+    // How much enhancing adds, for every prompt box on the page.
+    // The model server's address and model live in Settings.
+    if AiCreate.data.tab != 3: Row {
+        label: I18n.t("ai.enhance");
+        SegmentedControl {
+            options: [I18n.t("ai.detailLittle"), I18n.t("ai.detailLot"), I18n.t("ai.detailMaximum")];
+            current: AiCreate.data.enhance-detail;
+            changed(index) => { AiCreate.enhance-detail-changed(index); }
+        }
+    }
+    if AiCreate.data.tab != 3: Text {
+        text: I18n.t("ai.enhanceNote");
+        color: Theme.fg-muted;
+        font-size: Theme.fs;
+        wrap: word-wrap;
+    }
+
     if AiCreate.data.tab == 0: VerticalLayout {
         spacing: 10px;
 
@@ -561,6 +642,10 @@ export component AiCreatePage inherits VerticalLayout {
             value: AiCreate.data.video-prompt;
             placeholder: I18n.t("ai.videoPrompt");
             edited(text) => { AiCreate.prompt-edited(0, text); }
+        }
+        EnhanceRow {
+            box-index: 0;
+            can-undo: AiCreate.data.enhance-undo-video;
         }
 
         Row {
@@ -626,6 +711,12 @@ export component AiCreatePage inherits VerticalLayout {
                 changed(index) => { AiCreate.ratio-changed(0, index); }
             }
         }
+        if AiCreate.data.video-ratio-project: Text {
+            text: I18n.t("ai.shapeFromProject");
+            color: Theme.fg-muted;
+            font-size: Theme.fs;
+            wrap: word-wrap;
+        }
         Row {
             label: I18n.t("ai.size");
             Rail {
@@ -671,6 +762,10 @@ export component AiCreatePage inherits VerticalLayout {
             value: AiCreate.data.image-prompt;
             placeholder: I18n.t("ai.imagePrompt");
             edited(text) => { AiCreate.prompt-edited(1, text); }
+        }
+        EnhanceRow {
+            box-index: 1;
+            can-undo: AiCreate.data.enhance-undo-image;
         }
         Row {
             label: I18n.t("ai.model");
@@ -719,6 +814,75 @@ export component AiCreatePage inherits VerticalLayout {
     }
 
     if AiCreate.data.tab == 2: VerticalLayout {
+        spacing: 10px;
+
+        Row {
+            label: I18n.t("ai.style");
+            NamePicker {
+                value: AiCreate.data.music-style;
+                kind: 3;
+                picked(name) => { AiCreate.music-style-picked(name); }
+            }
+        }
+        Text {
+            text: I18n.t("ai.describeSong");
+            color: Theme.fg-muted;
+            font-size: Theme.fs;
+        }
+        PromptBox {
+            value: AiCreate.data.music-description;
+            placeholder: I18n.t("ai.musicDescription");
+            edited(text) => { AiCreate.prompt-edited(2, text); }
+        }
+        EnhanceRow {
+            box-index: 2;
+            can-undo: AiCreate.data.enhance-undo-music;
+        }
+        Text {
+            text: I18n.t("ai.lyrics");
+            color: Theme.fg-muted;
+            font-size: Theme.fs;
+        }
+        PromptBox {
+            value: AiCreate.data.music-lyrics;
+            placeholder: I18n.t("ai.musicLyrics");
+            edited(text) => { AiCreate.prompt-edited(3, text); }
+        }
+        EnhanceRow {
+            box-index: 3;
+            can-undo: AiCreate.data.enhance-undo-lyrics;
+        }
+        Text {
+            text: AiCreate.data.music-count;
+            color: AiCreate.data.music-too-long ? Theme.danger : Theme.fg-muted;
+            font-size: Theme.fs;
+            wrap: word-wrap;
+        }
+        Row {
+            label: I18n.t("ai.model");
+            NamePicker {
+                value: AiCreate.data.music-model;
+                kind: 2;
+                picked(name) => { AiCreate.model-picked(2, name); }
+            }
+        }
+        Row {
+            label: I18n.t("ai.longestSong");
+            SegmentedControl {
+                options: ["30s", "1 min", "2 min", "3 min", "4 min", "5 min", "10 min"];
+                current: AiCreate.data.music-seconds;
+                changed(index) => { AiCreate.music-seconds-changed(index); }
+            }
+        }
+        Text {
+            text: I18n.t("ai.musicNote");
+            color: Theme.fg-muted;
+            font-size: Theme.fs;
+            wrap: word-wrap;
+        }
+    }
+
+    if AiCreate.data.tab == 3: VerticalLayout {
         spacing: 10px;
 
         Row {
@@ -819,7 +983,7 @@ export component AiCreatePage inherits VerticalLayout {
         }
     }
 
-    if AiCreate.data.tab != 2: Row {
+    if AiCreate.data.tab != 3: Row {
         label: I18n.t("ai.seed");
         HorizontalLayout {
             spacing: 8px;
@@ -850,7 +1014,7 @@ export component AiCreatePage inherits VerticalLayout {
     Row {
         label: I18n.t("ai.whenDone");
         SegmentedControl {
-            options: AiCreate.data.tab == 2 && AiCreate.data.upscale-can-swap
+            options: AiCreate.data.tab == 3 && AiCreate.data.upscale-can-swap
                 ? [I18n.t("ai.toBin"), I18n.t("ai.insert"), I18n.t("ai.newTrack"), I18n.t("ai.replaceClip")]
                 : [I18n.t("ai.toBin"), I18n.t("ai.insert"), I18n.t("ai.newTrack")];
             current: AiCreate.data.placement;
@@ -895,7 +1059,8 @@ export component AiCreatePage inherits VerticalLayout {
         Button {
             label: AiCreate.data.running
                 ? I18n.t("ai.working")
-                : AiCreate.data.tab == 2 ? I18n.t("ai.upscaleIt")
+                : AiCreate.data.tab == 3 ? I18n.t("ai.upscaleIt")
+                : AiCreate.data.tab == 2 ? I18n.t("ai.makeSong")
                 : I18n.t("ai.create");
             glyph: Glyph.wand;
             primary: true;

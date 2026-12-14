@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah
 
 //! ComfyUI on this machine, for the AI Create page: the MiniMax H3 video,
-//! Krea image and RelayVSR upscale workflows, queued on the ComfyUI the
+//! Krea image, ACE Music and RelayVSR upscale workflows, queued on the
+//! ComfyUI the
 //! person already runs and collected back as files.
 //!
 //! The workflows are templates, kept whole in `workflows/` and filled the
@@ -34,6 +35,7 @@ use crate::net::{self, Trust};
 const VIDEO_TEMPLATE: &str = include_str!("../workflows/minimax-h3.json");
 const IMAGE_TEMPLATE: &str = include_str!("../workflows/krea-image.json");
 const UPSCALE_TEMPLATE: &str = include_str!("../workflows/relayvsr-upscale.json");
+const MUSIC_TEMPLATE: &str = include_str!("../workflows/ace-music.json");
 
 /// Where ComfyUI listens unless the person says otherwise.
 pub const DEFAULT_ADDRESS: &str = "http://127.0.0.1:8188";
@@ -50,8 +52,97 @@ pub const RATIOS: [(u32, u32); 8] = [
     (21, 9),
 ];
 
+/// The row of [`RATIOS`] nearest a size's shape, for showing which
+/// shape button a project's own ratio stands closest to. The size a
+/// run is made at follows the project exactly; this is only the
+/// button that lights.
+pub fn nearest_ratio(width: u32, height: u32) -> usize {
+    let shape = f64::from(width.max(1)) / f64::from(height.max(1));
+    RATIOS
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            let err = |ratio: &(u32, u32)| {
+                (shape / (f64::from(ratio.0) / f64::from(ratio.1)))
+                    .ln()
+                    .abs()
+            };
+            err(a).total_cmp(&err(b))
+        })
+        .map(|(at, _)| at)
+        .unwrap_or(0)
+}
+
 /// The lengths a video may be, in seconds.
 pub const DURATIONS: [u32; 6] = [3, 5, 8, 10, 12, 15];
+
+/// The longest a song may be, in seconds. It is a maximum: the model
+/// may finish sooner when the song ends naturally.
+pub const MUSIC_DURATIONS: [u32; 7] = [30, 60, 120, 180, 240, 300, 600];
+
+/// Description and lyrics together may be at most this many
+/// characters; the music model reads no more.
+pub const MUSIC_CHAR_LIMIT: usize = 4096;
+
+/// The music styles a song can start from: (category, name, the words
+/// picking it puts in the description box). The words describe a
+/// sound - tempo, instruments, the voice, the production - and stay
+/// editable after picking, like any description typed by hand.
+#[rustfmt::skip]
+pub const MUSIC_STYLES: &[(&str, &str, &str)] = &[
+    ("Hip-Hop & Rap", "Notorious B.I.G. style", "90s East Coast boom bap hip-hop, 92 BPM, dusty jazz piano loop, heavy kick and snare, deep rolling bassline. Male rapper with a deep smooth baritone, laid-back confident flow, vivid street storytelling, effortless rhymes. Soulful female vocal hook. Clean lyrics, warm vinyl crackle, classic New York production."),
+    ("Hip-Hop & Rap", "Tupac style", "90s West Coast hip-hop, 90 BPM, funky bassline, soulful piano and strings, G-funk synths. Male rapper with a passionate raspy voice, emotional urgent delivery, poetic verses about struggle and hope. Big melodic sung chorus. Clean lyrics, heartfelt and raw, classic California production."),
+    ("Hip-Hop & Rap", "Ludacris style", "High-energy Southern hip-hop, Atlanta bounce, 98 BPM, booming 808 bass, crisp snare, funky synth stabs and brass hits. Male rapper with a deep playful voice, fast triplet flows, exaggerated delivery, witty punchlines, ad-libs between lines. Huge call-and-response chorus with crowd chants. Clean lyrics, fun and cocky, club-ready mix."),
+    ("Hip-Hop & Rap", "Eminem style", "Aggressive hip-hop, 140 BPM, dark minor-key piano, hard-hitting drums, tense strings. Male rapper with an intense nasal voice, rapid-fire multisyllabic rhymes, shifting speeds, angry and confessional delivery. Dramatic shouted chorus. Clean lyrics, raw emotion, dramatic cinematic production."),
+    ("Hip-Hop & Rap", "Jay-Z style", "Polished East Coast hip-hop, 95 BPM, soul sample loop with chopped vocals, crisp drums, luxurious strings. Male rapper with a cool confident voice, relaxed behind-the-beat flow, clever wordplay about success and hustle. Smooth sung hook. Clean lyrics, expensive-sounding mix, timeless New York production."),
+    ("Hip-Hop & Rap", "Kanye West style", "Soulful hip-hop, 90 BPM, sped-up soul sample with pitched vocals, gospel choir touches, booming drums, orchestral strings. Male rapper with an earnest voice, thoughtful verses about faith, fame and ambition. Grand anthemic chorus. Clean lyrics, lush maximalist production."),
+    ("Hip-Hop & Rap", "50 Cent style", "Hard street hip-hop, 95 BPM, dark piano riff, heavy bass, menacing strings, sparse hard drums. Male rapper with a low gritty voice, slow deliberate flow, cocky taunting delivery. Catchy repetitive chant hook. Clean lyrics, dark club energy, punchy mix."),
+    ("Hip-Hop & Rap", "Bone Thugs-N-Harmony style", "Melodic Midwest hip-hop, 140 BPM, smooth R&B chords, deep bass, shimmering synths. Multiple male rappers harmonizing, rapid melodic double-time flows that sing and rap at once, layered harmonies on every line. Soaring sung chorus. Clean lyrics, spiritual and emotional, silky production."),
+    ("Hip-Hop & Rap", "Nicki Minaj style", "Bold pop-rap, 130 BPM, bright synths, punchy pop drums, playful sound effects. Female rapper with an animated voice switching between sweet singing and fierce rapid verses, character voices, witty punchlines. Huge pop chorus with sung hook. Clean lyrics, colorful and confident, glossy production."),
+    ("Hip-Hop & Rap", "Megan Thee Stallion style", "Hard Southern hip-hop, 100 BPM, booming 808s, aggressive brass and synth stabs. Female rapper with a deep powerful voice, commanding confident flow, boastful punchlines, strong ad-libs. Chant-style chorus made for dancing. Clean lyrics, fierce and fun, chest-rattling mix."),
+    ("Hip-Hop & Rap", "Drake style", "Moody melodic hip-hop, 85 BPM, atmospheric synths, soft piano, deep sub bass, sparse trap drums. Male artist half-singing half-rapping with a smooth emotional voice, introspective verses about success and relationships. Melodic sung hook. Clean lyrics, spacious late-night production."),
+    ("Hip-Hop & Rap", "Kendrick Lamar style", "Jazz-infused West Coast hip-hop, 95 BPM, live jazz band, funky bass, soulful samples, shifting beat switches. Male rapper with a dynamic voice changing characters and cadences, dense poetic storytelling. Thoughtful sung chorus. Clean lyrics, artistic and layered production."),
+    ("Hip-Hop & Rap", "Lil Wayne style", "Southern hip-hop, 100 BPM, heavy synth lead, booming 808s, hard snare. Male rapper with a raspy voice, stream-of-consciousness flow, endless punchlines and metaphors, playful ad-libs. Catchy repetitive hook. Clean lyrics, energetic mixtape feel."),
+    ("Hip-Hop & Rap", "Snoop Dogg style", "Laid-back G-funk, 95 BPM, funky bassline, whiny synth lead, smooth West Coast groove. Male rapper with a smooth relaxed drawl, effortless flowing delivery, cool and playful. Funky sung chorus. Clean lyrics, sunny California production."),
+    ("Hip-Hop & Rap", "Outkast style", "Eclectic Southern hip-hop, 100 BPM, funky live bass, gospel organ, quirky synths, soulful horns. Two male rappers trading verses, one smooth and poetic, one wild and animated. Big funky sung chorus. Clean lyrics, creative and joyful production."),
+    ("Hip-Hop & Rap", "Missy Elliott style", "Futuristic hip-hop, 105 BPM, bouncy electronic beat, weird synth sounds, heavy bass, playful effects. Female rapper with a bold confident voice, rhythmic stop-start flow, fun call-and-response lines. Catchy chant chorus. Clean lyrics, inventive dance production."),
+    ("Hip-Hop & Rap", "Cardi B style", "Hard trap hip-hop, 140 BPM, dark piano, rattling hi-hats, booming 808s. Female rapper with a loud Bronx-accented voice, aggressive confident flow, funny boastful punchlines. Simple chant hook. Clean lyrics, raw club energy."),
+    ("R&B & Soul", "Beyoncé style", "Powerful modern R&B pop, 100 BPM, lush harmonies, punchy drums, strings and horns. Female singer with a huge soulful voice, runs and belts, confident empowering delivery. Massive anthemic chorus. Clean lyrics, glossy stadium production."),
+    ("R&B & Soul", "Usher style", "Smooth 2000s R&B, 95 BPM, silky synths, finger snaps, deep bass, romantic piano. Male singer with a smooth tenor, falsetto runs, heartfelt verses about love. Big melodic chorus. Clean lyrics, polished romantic production."),
+    ("R&B & Soul", "Alicia Keys style", "Soulful piano R&B, 85 BPM, grand piano lead, warm strings, gentle drums. Female singer with a rich powerful voice, gospel-tinged delivery, emotional storytelling. Soaring chorus. Clean lyrics, timeless soul production."),
+    ("R&B & Soul", "Bruno Mars style", "Retro funk pop, 110 BPM, funky bass, disco strings, horns, tight drums. Male singer with a bright soulful voice, playful energy, falsetto hooks. Huge singalong chorus. Clean lyrics, joyful vintage-meets-modern production."),
+    ("R&B & Soul", "Whitney Houston style", "Classic power ballad, 75 BPM, piano and strings building to full band. Female singer with a towering crystal-clear voice, huge sustained notes, emotional verses exploding into a giant chorus. Clean lyrics, grand 80s production."),
+    ("R&B & Soul", "Marvin Gaye style", "Classic Motown soul, 95 BPM, smooth bassline, strings, tambourine, warm horns. Male singer with a silky voice, layered harmonies, romantic pleading delivery. Smooth chorus. Clean lyrics, warm vintage production."),
+    ("Pop", "Taylor Swift style", "Modern pop storytelling, 115 BPM, acoustic guitar and bright synths, punchy drums. Female singer with a clear conversational voice, detailed personal verses, huge catchy chorus. Clean lyrics, polished radio production."),
+    ("Pop", "Ed Sheeran style", "Acoustic pop, 100 BPM, looped acoustic guitar, handclaps, warm bass. Male singer with a gentle soulful voice, rhythmic verses, romantic singalong chorus. Clean lyrics, intimate production that builds big."),
+    ("Pop", "Adele style", "Emotional soul pop ballad, 80 BPM, piano, strings, gospel backing vocals. Female singer with a deep powerful voice, heartbroken verses, massive belted chorus. Clean lyrics, grand timeless production."),
+    ("Pop", "Michael Jackson style", "80s dance pop, 115 BPM, funky bassline, punchy drums, bright synths, guitar riffs. Male singer with a rhythmic breathy voice, hiccups and ad-libs, explosive dance chorus. Clean lyrics, precision pop production."),
+    ("Pop", "Dua Lipa style", "Disco pop, 120 BPM, funky bass, disco strings, four-on-the-floor drums. Female singer with a cool smoky voice, confident verses, euphoric dance chorus. Clean lyrics, glossy club production."),
+    ("Country", "Johnny Cash style", "Classic outlaw country, 100 BPM, boom-chicka-boom guitar, upright bass, simple drums. Male singer with a deep weathered baritone, plainspoken storytelling verses. Simple memorable chorus. Clean lyrics, raw vintage production."),
+    ("Country", "Dolly Parton style", "Classic country, 110 BPM, acoustic guitar, fiddle, steel guitar, piano. Female singer with a bright sweet voice and vibrato, heartfelt storytelling, soaring chorus. Clean lyrics, warm Nashville production."),
+    ("Country", "Luke Combs style", "Modern country rock, 100 BPM, electric guitars, big drums, fiddle touches. Male singer with a gritty powerful voice, working-man verses, arena-sized chorus. Clean lyrics, punchy modern production."),
+    ("Country", "Chris Stapleton style", "Southern soul country, 85 BPM, bluesy electric guitar, organ, steady groove. Male singer with a raspy soulful voice, emotional verses, huge belted chorus. Clean lyrics, raw live-band production."),
+    ("Rock", "AC/DC style", "Hard rock, 125 BPM, crunchy power-chord guitars, pounding drums, driving bass. Male singer with a high raspy screech, simple shout-along chorus, guitar solo. Clean lyrics, raw loud production."),
+    ("Rock", "Metallica style", "Thrash metal, 180 BPM, fast palm-muted guitars, double-kick drums, heavy bass. Male singer with a gritty bark, aggressive verses, anthemic chorus, shredding solo. Clean lyrics, massive heavy production."),
+    ("Rock", "Queen style", "Theatrical rock, 120 BPM, layered guitars, piano, operatic harmonies, stomping drums. Male singer with a huge operatic voice, dramatic verses, stadium chant chorus. Clean lyrics, grand layered production."),
+    ("Rock", "Nirvana style", "Grunge rock, 115 BPM, quiet-loud dynamics, distorted guitars, raw drums. Male singer with a raspy voice, mumbled verses exploding into screamed chorus. Clean lyrics, raw underground production."),
+    ("Rock", "Elvis Presley style", "50s rock and roll, 160 BPM, twangy guitar, slap bass, piano, simple drums. Male singer with a deep smooth voice, playful hiccups, catchy chorus. Clean lyrics, vintage Sun Studio production."),
+    ("Gospel & Worship", "Gospel choir", "Uplifting gospel, 100 BPM, piano, Hammond organ, handclaps, full choir harmonies. Powerful lead singer trading lines with the choir, call-and-response, joyful build to a big finish. Clean lyrics of praise and hope, warm live production."),
+    ("Gospel & Worship", "Modern worship", "Contemporary worship, 75 BPM, atmospheric guitars, piano, soft drums building to an anthem. Gentle lead vocal, singable repetitive chorus, big final section with harmonies. Clean lyrics of praise, spacious production."),
+    ("Gospel & Worship", "Classic hymn", "Traditional hymn, 80 BPM, piano and organ, four-part harmonies. Congregation-style singing, reverent verses, strong final verse. Clean sacred lyrics, simple timeless production."),
+    ("Jazz, Blues & Chill", "Louis Armstrong style", "Classic New Orleans jazz, 120 BPM, trumpet lead, clarinet, banjo, upright bass, swinging drums. Male singer with a gravelly joyful voice, scat singing, cheerful chorus. Clean lyrics, vintage warm production."),
+    ("Jazz, Blues & Chill", "B.B. King style", "Electric blues, 90 BPM, expressive lead guitar with vibrato, Hammond organ, horns, shuffle drums. Male singer with a soulful gritty voice, call-and-response with the guitar. Clean lyrics, smoky club production."),
+    ("Jazz, Blues & Chill", "Lo-fi chill", "Lo-fi hip-hop instrumental, 80 BPM, dusty piano chords, vinyl crackle, soft boom bap drums, warm bass. No vocals, relaxing study mood, gentle tape wobble. Cozy production."),
+    ("Jazz, Blues & Chill", "Smooth jazz", "Smooth jazz instrumental, 95 BPM, silky saxophone lead, electric piano, gentle groove, soft bass. No vocals, romantic evening mood, polished production."),
+    ("Dance & Electronic", "House anthem", "Uplifting house, 124 BPM, four-on-the-floor kick, piano chords, diva vocal chops, big build and drop. Female singer with a powerful voice, euphoric chorus. Clean lyrics, festival production."),
+    ("Dance & Electronic", "Dubstep drop", "Heavy dubstep, 150 BPM, half-time drums, growling bass wobbles, dramatic build, massive drop. Minimal chopped vocal samples, no full lyrics. Clean, huge sound-design production."),
+    ("Dance & Electronic", "Synthwave", "Retro synthwave instrumental, 110 BPM, analog synths, gated drums, driving bass arpeggio. No vocals, neon 80s night-drive mood, glossy retro production."),
+    ("Cinematic & Other", "Epic trailer", "Epic cinematic orchestral, 90 BPM, taiko drums, soaring strings, brass fanfares, choir. No lyrics, heroic building intensity, massive final hit. Hollywood trailer production."),
+    ("Cinematic & Other", "Emotional piano", "Emotional piano ballad instrumental, 70 BPM, solo grand piano with soft strings. No vocals, tender and hopeful, gentle build. Intimate film-score production."),
+    ("Cinematic & Other", "Reggae", "Classic reggae, 75 BPM, offbeat guitar skank, deep bass, organ, relaxed drums. Male singer with a warm voice, uplifting verses, singalong chorus. Clean lyrics, sunny production."),
+    ("Cinematic & Other", "Latin pop", "Latin pop reggaeton, 95 BPM, dembow rhythm, bright synths, acoustic guitar touches. Male and female singers trading lines, catchy bilingual chorus. Clean lyrics, glossy summer production."),
+    ("Cinematic & Other", "Kids fun song", "Cheerful kids song, 120 BPM, ukulele, handclaps, xylophone, simple drums. Friendly group singing, easy repetitive chorus, counting or ABC theme. Clean simple lyrics, bright production."),
+];
 
 /// One LoRA row: a file, how hard it pulls, and whether it is in the run.
 /// A row that is off, or names nothing, is left out and the chain closes
@@ -137,6 +228,25 @@ pub struct ImageRequest {
 pub struct UpscaleRequest {
     /// The file, on this disk.
     pub source: PathBuf,
+}
+
+/// A song to make. The description is the sound of it - genre, tempo,
+/// instruments, the voice - and the lyrics, when there are any, carry
+/// their section tags ([Verse], [Chorus]) in the text. Empty lyrics
+/// make an instrumental.
+#[derive(Clone, Debug)]
+pub struct MusicRequest {
+    /// What the song sounds like.
+    pub description: String,
+    /// The words sung, or empty for an instrumental.
+    pub lyrics: String,
+    /// The checkpoint file, as ComfyUI lists it.
+    pub model: String,
+    /// The longest the song may be, in seconds: a row of
+    /// [`MUSIC_DURATIONS`].
+    pub seconds: u32,
+    /// The noise seed.
+    pub seed: u64,
 }
 
 /// What a run is doing, in the order it does it. The window says it in
@@ -461,6 +571,29 @@ pub fn upscale_workflow(uploaded: &str) -> Value {
     Value::Object(workflow)
 }
 
+/// The song workflow, filled. The description is trimmed, as it was
+/// before; the lyrics go as written, empty for an instrumental. The
+/// sampler's settings are the template's, fixed.
+pub fn music_workflow(request: &MusicRequest) -> Value {
+    let mut workflow = template(MUSIC_TEMPLATE);
+    if let Some(node) = inputs(&mut workflow, "m1") {
+        node.insert("ckpt_name".into(), json!(request.model));
+    }
+    if let Some(node) = inputs(&mut workflow, "m2") {
+        node.insert("value".into(), json!(request.description.trim()));
+    }
+    if let Some(node) = inputs(&mut workflow, "m3") {
+        node.insert("value".into(), json!(request.lyrics));
+    }
+    if let Some(node) = inputs(&mut workflow, "m4") {
+        node.insert("value".into(), json!(request.seconds));
+    }
+    if let Some(node) = inputs(&mut workflow, "m5") {
+        node.insert("seed".into(), json!(request.seed));
+    }
+    Value::Object(workflow)
+}
+
 /// The options an `object_info` input spec lists, in either shape
 /// ComfyUI has used: the classic list of lists, or the COMBO object.
 fn extract_options(spec: Option<&Value>) -> Vec<String> {
@@ -517,7 +650,11 @@ fn is_video(filename: &str, entry: &Value, listed_as_video: bool) -> bool {
     if ["mp4", "webm", "mov", "mkv", "m4v", "avi"].contains(&extension.as_str()) {
         return true;
     }
-    if ["png", "jpg", "jpeg", "webp", "gif", "bmp"].contains(&extension.as_str()) {
+    if [
+        "png", "jpg", "jpeg", "webp", "gif", "bmp", "mp3", "wav", "flac", "ogg", "m4a", "aac",
+    ]
+    .contains(&extension.as_str())
+    {
         return false;
     }
     if entry.get("animated").and_then(Value::as_bool) == Some(true) {
@@ -543,15 +680,20 @@ struct Output {
 }
 
 /// The files in a history entry's outputs, or a socket `executed`
-/// message's: the videos list, the images list and the gifs list of
-/// every node that made something.
+/// message's: the videos, images, gifs and audio lists of every node
+/// that made something.
 fn collect_outputs(outputs: &Value) -> Vec<Output> {
     let mut made = Vec::new();
     let Some(nodes) = outputs.as_object() else {
         return made;
     };
     for node in nodes.values() {
-        for (list, listed_as_video) in [("videos", true), ("images", false), ("gifs", true)] {
+        for (list, listed_as_video) in [
+            ("videos", true),
+            ("images", false),
+            ("gifs", true),
+            ("audio", false),
+        ] {
             let Some(files) = node.get(list).and_then(Value::as_array) else {
                 continue;
             };
@@ -768,11 +910,12 @@ impl Client {
         })
     }
 
-    /// The diffusion models and LoRAs ComfyUI has, each list merged from
-    /// the node that loads them and the folder that holds them. A list
-    /// that cannot be read is empty rather than an error: the other
-    /// three may still answer, and a name can always be typed.
-    pub fn lists(&self) -> (Vec<String>, Vec<String>) {
+    /// The diffusion models, LoRAs and checkpoints ComfyUI has, each
+    /// list merged from the node that loads them and the folder that
+    /// holds them. A list that cannot be read is empty rather than an
+    /// error: the others may still answer, and a name can always be
+    /// typed.
+    pub fn lists(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
         let from_node = |path: &str, node: &str, input: &str| {
             self.get_json(path)
                 .ok()
@@ -810,7 +953,15 @@ impl Client {
             ),
             from_folder("/models/loras"),
         );
-        (models, loras)
+        let checkpoints = merge_names(
+            from_node(
+                "/object_info/CheckpointLoaderSimple",
+                "CheckpointLoaderSimple",
+                "ckpt_name",
+            ),
+            from_folder("/models/checkpoints"),
+        );
+        (models, loras, checkpoints)
     }
 
     /// One file handed to ComfyUI - a picture, or a whole video, which
@@ -1286,6 +1437,17 @@ impl Client {
         self.run(image_workflow(request), folder, cancel, progress)
     }
 
+    /// A song made whole.
+    pub fn make_music(
+        &self,
+        request: &MusicRequest,
+        folder: &Path,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Vec<Made>, Halt> {
+        self.run(music_workflow(request), folder, cancel, progress)
+    }
+
     /// A video upscaled whole.
     pub fn upscale_video(
         &self,
@@ -1331,15 +1493,15 @@ fn free_path(folder: &Path, filename: &str) -> PathBuf {
     unreachable!("a numbering with no end")
 }
 
-/// The nodes whose progress is the sampling itself, across the three
+/// The nodes whose progress is the sampling itself, across the four
 /// workflows.
-const SAMPLING_NODES: [&str; 5] = ["342", "341", "391", "55", "108:6"];
+const SAMPLING_NODES: [&str; 6] = ["342", "341", "391", "55", "108:6", "m10"];
 
 /// What a node starting says the run is doing, and how far through the
 /// whole run that step at least is.
 fn stage_of(node: &str) -> (Stage, f32) {
     match node {
-        "105_6" | "57" | "108:4" | "346" | "404" | "360" | "349" | "402" | "403" | "1" => {
+        "105_6" | "57" | "108:4" | "346" | "404" | "360" | "349" | "402" | "403" | "1" | "m1" => {
             (Stage::Loading, 0.02)
         }
         "105_144" | "105_145" | "ui_lora_3" | "ui_lora_4" | "61" | "64" | "65"
@@ -1347,11 +1509,11 @@ fn stage_of(node: &str) -> (Stage, f32) {
         "344" | "105_128" | "105_127" | "396:2" | "396:394" | "396:395" | "108:5" => {
             (Stage::Loading, 0.08)
         }
-        "345" | "53" | "60" | "347" => (Stage::Encoding, 0.12),
-        "342" | "341" | "391" | "55" | "108:6" => (Stage::Sampling, 0.20),
-        "343" | "56" | "108:104" => (Stage::Decoding, 0.86),
+        "345" | "53" | "60" | "347" | "m6" | "m7" => (Stage::Encoding, 0.12),
+        "342" | "341" | "391" | "55" | "108:6" | "m10" => (Stage::Sampling, 0.20),
+        "343" | "56" | "108:104" | "m11" => (Stage::Decoding, 0.86),
         "105_23" => (Stage::Decoding, 0.92),
-        "92" | "29" | "106" | "105_91" | "108:105" => (Stage::Saving, 0.96),
+        "92" | "29" | "106" | "105_91" | "108:105" | "m13" => (Stage::Saving, 0.96),
         _ => (Stage::Loading, 0.02),
     }
 }
@@ -1711,6 +1873,29 @@ mod tests {
     }
 
     #[test]
+    fn music_workflow_is_filled() {
+        let request = MusicRequest {
+            description: "  warm soul, 95 BPM  ".into(),
+            lyrics: "[Verse]\nhello".into(),
+            model: "ace.safetensors".into(),
+            seconds: 120,
+            seed: 9,
+        };
+        let workflow = music_workflow(&request);
+        assert_eq!(workflow["m1"]["inputs"]["ckpt_name"], "ace.safetensors");
+        // The description is trimmed; the lyrics go as written.
+        assert_eq!(workflow["m2"]["inputs"]["value"], "warm soul, 95 BPM");
+        assert_eq!(workflow["m3"]["inputs"]["value"], "[Verse]\nhello");
+        assert_eq!(workflow["m4"]["inputs"]["value"], 120);
+        assert_eq!(workflow["m5"]["inputs"]["seed"], 9);
+        // The sampler's fixed settings stand.
+        assert_eq!(workflow["m10"]["inputs"]["steps"], 15);
+        assert_eq!(workflow["m10"]["inputs"]["sampler_name"], "ab3");
+        assert_eq!(workflow["m13"]["inputs"]["format"], "mp3");
+        assert_eq!(MUSIC_STYLES.len(), 52);
+    }
+
+    #[test]
     fn option_lists_read_both_shapes() {
         let classic = json!([["a.safetensors", "b.safetensors"], {}]);
         assert_eq!(extract_options(Some(&classic)).len(), 2);
@@ -1728,11 +1913,15 @@ mod tests {
         let outputs = json!({
             "92": { "images": [{ "filename": "MiniMax_H3_00001.mp4", "subfolder": "video", "type": "output" }] },
             "29": { "images": [{ "filename": "Krea2_00001.png" }] },
+            "m13": { "audio": [{ "filename": "ace_music_flash_00001.mp3", "subfolder": "audio", "type": "output" }] },
         });
         let made = collect_outputs(&outputs);
-        assert_eq!(made.len(), 2);
+        assert_eq!(made.len(), 3);
         assert!(made.iter().any(|out| out.video && out.subfolder == "video"));
-        assert!(made.iter().any(|out| !out.video));
+        assert!(
+            made.iter()
+                .any(|out| !out.video && out.filename.ends_with(".mp3"))
+        );
     }
 
     #[test]
@@ -1766,6 +1955,15 @@ mod tests {
         held.drain(..used);
         assert!(frame(&held).is_none());
         assert_eq!(base64(b"hello world!"), "aGVsbG8gd29ybGQh");
+    }
+
+    #[test]
+    fn nearest_ratio_lights_the_closest_button() {
+        assert_eq!(nearest_ratio(1920, 1080), 6);
+        assert_eq!(nearest_ratio(1080, 1920), 5);
+        assert_eq!(nearest_ratio(1000, 1000), 0);
+        assert_eq!(nearest_ratio(2560, 1080), 7);
+        assert_eq!(nearest_ratio(0, 0), 0);
     }
 
     #[test]

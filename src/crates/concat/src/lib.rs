@@ -2841,6 +2841,30 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         page.on_steps_changed(on_window!(|state, index: i32| {
             state.handle(Msg::AiCreate(AiMsg::StepsChanged(index)));
         }));
+        page.on_music_style_picked(on_window!(|state, name: SharedString| {
+            state.handle(Msg::AiCreate(AiMsg::MusicStylePicked(name.to_string())));
+        }));
+        page.on_music_seconds_changed(on_window!(|state, index: i32| {
+            state.handle(Msg::AiCreate(AiMsg::MusicSecondsChanged(index)));
+        }));
+        page.on_enhance(on_window!(|state, box_: i32| {
+            state.handle(Msg::AiCreate(AiMsg::Enhance(box_)));
+        }));
+        page.on_enhance_undo(on_window!(|state, box_: i32| {
+            state.handle(Msg::AiCreate(AiMsg::EnhanceUndo(box_)));
+        }));
+        page.on_enhance_detail_changed(on_window!(|state, index: i32| {
+            state.handle(Msg::AiCreate(AiMsg::EnhanceDetailChanged(index)));
+        }));
+        page.on_enhance_address_edited(on_window!(|state, text: SharedString| {
+            state.handle(Msg::AiCreate(AiMsg::EnhanceAddressEdited(text.to_string())));
+        }));
+        page.on_enhance_model_picked(on_window!(|state, name: SharedString| {
+            state.handle(Msg::AiCreate(AiMsg::EnhanceModelPicked(name.to_string())));
+        }));
+        page.on_enhance_test(on_window!(|state| {
+            state.handle(Msg::AiCreate(AiMsg::EnhanceTest));
+        }));
         page.on_placement_changed(on_window!(|state, index: i32| {
             state.handle(Msg::AiCreate(AiMsg::PlacementChanged(index)));
         }));

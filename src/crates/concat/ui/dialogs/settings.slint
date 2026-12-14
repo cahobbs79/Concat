@@ -14,7 +14,7 @@ import { Select } from "../primitives/select.slint";
 import { PaneScroll } from "../workspace/pane.slint";
 import { HairlineSplitter } from "../workspace/splitter.slint";
 import { Editor } from "../editor.slint";
-import { AiCreate } from "../workspace/ai-create-page.slint";
+import { AiCreate, NamePicker } from "../workspace/ai-create-page.slint";
 
 // Settings: a fixed-height sheet with a column of pages down the side. The
 // model rows keep two things apart — a downloaded model is a *choice* and so
@@ -1150,6 +1150,55 @@ export component SettingsDialog inherits Sheet {
                     if AiCreate.data.connection != "": Text {
                         text: AiCreate.data.connection;
                         color: AiCreate.data.connected
+                            ? Theme.fg-muted : Theme.danger;
+                        font-size: Theme.fs;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // Where prompt enhancing finds its model: a model
+                // server on this machine - llama.cpp, LM Studio,
+                // Ollama. Read off the AI Create global, like the
+                // ComfyUI address above.
+                DialogSection {
+                    ruled: false;
+                    title: I18n.t("ai.enhanceAddress");
+                    hint: I18n.t("ai.enhanceAddressHint");
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Field {
+                            horizontal-stretch: 1;
+                            value: AiCreate.data.enhance-address;
+                            placeholder: "http://127.0.0.1:8099";
+                            technical: true;
+                            edited(text) => { AiCreate.enhance-address-edited(text); }
+                        }
+                        Button {
+                            label: AiCreate.data.enhance-testing
+                                ? I18n.t("ai.testing") : I18n.t("ai.test");
+                            enabled: !AiCreate.data.enhance-testing;
+                            clicked => { AiCreate.enhance-test(); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            width: 92px;
+                            text: I18n.t("ai.model");
+                            color: Theme.fg-muted;
+                            font-size: Theme.fs;
+                            vertical-alignment: center;
+                        }
+                        NamePicker {
+                            value: AiCreate.data.enhance-model;
+                            kind: 4;
+                            picked(name) => { AiCreate.enhance-model-picked(name); }
+                        }
+                    }
+                    if AiCreate.data.enhance-connection != "": Text {
+                        text: AiCreate.data.enhance-connection;
+                        color: AiCreate.data.enhance-connected
                             ? Theme.fg-muted : Theme.danger;
                         font-size: Theme.fs;
                         wrap: word-wrap;

@@ -1,0 +1,202 @@
+{
+  "m1": {
+    "class_type": "CheckpointLoaderSimple",
+    "inputs": {
+      "ckpt_name": ""
+    },
+    "_meta": {
+      "title": "Load Checkpoint"
+    }
+  },
+  "m2": {
+    "class_type": "PrimitiveStringMultiline",
+    "inputs": {
+      "value": ""
+    },
+    "_meta": {
+      "title": "Caption"
+    }
+  },
+  "m3": {
+    "class_type": "PrimitiveStringMultiline",
+    "inputs": {
+      "value": ""
+    },
+    "_meta": {
+      "title": "Lyrics"
+    }
+  },
+  "m4": {
+    "class_type": "PrimitiveFloat",
+    "inputs": {
+      "value": 60
+    },
+    "_meta": {
+      "title": "Maximum duration (seconds)"
+    }
+  },
+  "m5": {
+    "class_type": "SeedNode",
+    "inputs": {
+      "seed": 0
+    },
+    "_meta": {
+      "title": "Seed"
+    }
+  },
+  "m6": {
+    "class_type": "AceMusicFlashGenerateABC",
+    "inputs": {
+      "caption": [
+        "m2",
+        0
+      ],
+      "clip": [
+        "m1",
+        1
+      ],
+      "duration": [
+        "m4",
+        0
+      ],
+      "lyrics": [
+        "m3",
+        0
+      ],
+      "seed": [
+        "m5",
+        0
+      ],
+      "max_abc_tokens": 8192
+    },
+    "_meta": {
+      "title": "Generate ABC"
+    }
+  },
+  "m7": {
+    "class_type": "TextEncodeAceMusicFlash",
+    "inputs": {
+      "abc": [
+        "m6",
+        0
+      ],
+      "caption": [
+        "m2",
+        0
+      ],
+      "clip": [
+        "m1",
+        1
+      ],
+      "duration": [
+        "m4",
+        0
+      ],
+      "lyrics": [
+        "m3",
+        0
+      ],
+      "plan_mode.plan": [
+        "m6",
+        1
+      ],
+      "seed": [
+        "m5",
+        0
+      ],
+      "use_abc": true
+    },
+    "_meta": {
+      "title": "ACE Music Flash Generate Music"
+    }
+  },
+  "m8": {
+    "class_type": "EmptyAceMusicFlashLatentAudio",
+    "inputs": {
+      "seconds": [
+        "m7",
+        1
+      ],
+      "batch_size": 1
+    },
+    "_meta": {
+      "title": "Empty Latent Audio"
+    }
+  },
+  "m9": {
+    "class_type": "ConditioningZeroOut",
+    "inputs": {
+      "conditioning": [
+        "m7",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Conditioning Zero Out"
+    }
+  },
+  "m10": {
+    "class_type": "KSampler",
+    "inputs": {
+      "cfg": 1,
+      "denoise": 1,
+      "latent_image": [
+        "m8",
+        0
+      ],
+      "model": [
+        "m1",
+        0
+      ],
+      "negative": [
+        "m9",
+        0
+      ],
+      "positive": [
+        "m7",
+        0
+      ],
+      "sampler_name": "ab3",
+      "scheduler": "simple",
+      "seed": [
+        "m5",
+        0
+      ],
+      "steps": 15
+    },
+    "_meta": {
+      "title": "KSampler"
+    }
+  },
+  "m11": {
+    "class_type": "VAEDecodeAudio",
+    "inputs": {
+      "samples": [
+        "m10",
+        0
+      ],
+      "vae": [
+        "m1",
+        2
+      ]
+    },
+    "_meta": {
+      "title": "VAE Decode Audio"
+    }
+  },
+  "m13": {
+    "class_type": "SaveAudioAdvanced",
+    "inputs": {
+      "audio": [
+        "m11",
+        0
+      ],
+      "filename_prefix": "audio/ace_music_flash",
+      "format": "mp3",
+      "format.quality": "V0"
+    },
+    "_meta": {
+      "title": "Save Audio"
+    }
+  }
+}

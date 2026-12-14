@@ -50,6 +50,7 @@ pub mod preview;
 #[cfg(test)]
 mod project_save_tests;
 pub mod projects;
+pub mod prompt_enhance;
 pub mod proxy;
 pub mod record;
 pub mod reverse;

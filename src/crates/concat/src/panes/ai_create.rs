@@ -45,7 +45,7 @@ pub struct AiSource {
 /// the playhead while it works does not move the landing.
 #[derive(Clone, Debug)]
 pub struct AiPending {
-    /// 0 video, 1 picture, 2 upscale.
+    /// 0 video, 1 picture, 2 music, 3 upscale.
     pub tab: usize,
     /// 0 the bin, 1 inserted at the playhead, 2 a new track there,
     /// 3 swapped into `clip`.
@@ -75,8 +75,10 @@ pub enum AiMsg {
     TestConnection,
     Tested(Box<Result<String, String>>),
     RefreshLists,
-    Lists(Vec<String>, Vec<String>),
-    /// kind 0 models, 1 LoRAs.
+    /// Diffusion models, LoRAs, checkpoints.
+    Lists(Vec<String>, Vec<String>, Vec<String>),
+    /// kind 0 models, 1 LoRAs, 2 checkpoints, 3 music styles,
+    /// 4 enhancer models.
     Search(i32, String),
     PromptEdited(i32, String),
     ModelPicked(i32, String),
@@ -89,6 +91,22 @@ pub enum AiMsg {
     RatioChanged(i32, i32),
     MpChanged(i32, f32),
     SecondsChanged(i32),
+    /// The style picked by name; its words fill the description box.
+    MusicStylePicked(String),
+    /// The longest the song may be: a row of the music lengths.
+    MusicSecondsChanged(i32),
+    /// Enhance one prompt box with the local model: 0 video,
+    /// 1 image, 2 music description, 3 lyrics.
+    Enhance(i32),
+    EnhanceDone(i32, Box<Result<String, String>>),
+    /// The words a box held before enhancing, put back.
+    EnhanceUndo(i32),
+    EnhanceDetailChanged(i32),
+    EnhanceAddressEdited(String),
+    EnhanceModelPicked(String),
+    EnhanceTest,
+    EnhanceTested(Box<Result<String, String>>),
+    EnhanceModels(Vec<String>),
     StepsChanged(i32),
     PlacementChanged(i32),
     SeedRandomChanged(bool),
@@ -125,6 +143,12 @@ pub struct AiCreatePane {
     pub video_seconds: usize,
     /// 0 is 2 steps, 1 is 4.
     pub video_steps: usize,
+    /// The project's own size, while a video is being made from a
+    /// timeline frame: the shape follows the project, overriding the
+    /// ratio picked by hand, until a shape button is actually pressed.
+    /// The hand-picked ratio is kept untouched underneath, so opening
+    /// the page by hand still finds it as it was left.
+    pub frame_ratio: Option<(u32, u32)>,
     pub references: [Option<AiSource>; 4],
     pub first_frame: Option<AiSource>,
     pub last_frame: Option<AiSource>,
@@ -133,6 +157,31 @@ pub struct AiCreatePane {
     pub image_loras: Vec<LoraChoice>,
     pub image_ratio: usize,
     pub image_mp: f64,
+    pub music_description: String,
+    pub music_lyrics: String,
+    pub music_model: String,
+    /// The longest the song may be: a row of
+    /// [`comfy::MUSIC_DURATIONS`].
+    pub music_seconds: usize,
+    pub music_style: String,
+    /// Where the enhancer's model server listens, and the model it
+    /// should use when it wants one named.
+    pub enhance_address: String,
+    pub enhance_model: String,
+    /// 0 a little, 1 a lot, 2 maximum.
+    pub enhance_detail: usize,
+    /// The enhancer's word on itself, and whether it answered.
+    pub enhance_connection: String,
+    pub enhance_connected: bool,
+    pub enhance_testing: bool,
+    /// The models the enhancer server listed, when it lists any.
+    pub enhance_models: Vec<String>,
+    /// The prompt box being enhanced, while one is.
+    pub enhancing: Option<i32>,
+    /// What each prompt box held before its last enhance, so the
+    /// words can be put back: 0 video, 1 image, 2 description,
+    /// 3 lyrics.
+    pub prompt_before: [Option<String>; 4],
     pub placement: usize,
     pub seed_random: bool,
     pub seed_text: String,
@@ -142,6 +191,8 @@ pub struct AiCreatePane {
     /// What ComfyUI said it has.
     pub models: Vec<String>,
     pub loras: Vec<String>,
+    /// The checkpoints ComfyUI has, for the music model picker.
+    pub checkpoints: Vec<String>,
     /// The picker's matches for the query last typed.
     pub matches: Vec<String>,
     pub lists_asked: bool,
@@ -187,7 +238,7 @@ impl AiCreatePane {
     /// The page as it was last left.
     pub fn from_prefs(prefs: &crate::prefs::AiPrefs) -> Self {
         AiCreatePane {
-            tab: prefs.tab.min(2),
+            tab: prefs.tab.min(3),
             address: prefs.address.clone(),
             connection: String::new(),
             connected: false,
@@ -203,6 +254,7 @@ impl AiCreatePane {
                 .position(|seconds| *seconds == prefs.video_seconds)
                 .unwrap_or(1),
             video_steps: usize::from(prefs.video_steps > 2),
+            frame_ratio: None,
             references: [None, None, None, None],
             first_frame: None,
             last_frame: None,
@@ -214,6 +266,23 @@ impl AiCreatePane {
             // Placement 3 (replace the clip) needs a clip, which is not
             // restored; restoring it lit nothing and silently became
             // a new track at Create.
+            music_description: prefs.music_description.clone(),
+            music_lyrics: prefs.music_lyrics.clone(),
+            music_model: prefs.music_model.clone(),
+            music_seconds: comfy::MUSIC_DURATIONS
+                .iter()
+                .position(|seconds| *seconds == prefs.music_seconds)
+                .unwrap_or(1),
+            music_style: prefs.music_style.clone(),
+            enhance_address: prefs.enhance_address.clone(),
+            enhance_model: prefs.enhance_model.clone(),
+            enhance_detail: prefs.enhance_detail.min(2),
+            enhance_connection: String::new(),
+            enhance_connected: false,
+            enhance_testing: false,
+            enhance_models: Vec::new(),
+            enhancing: None,
+            prompt_before: [None, None, None, None],
             placement: if prefs.placement >= 3 {
                 0
             } else {
@@ -225,6 +294,7 @@ impl AiCreatePane {
             upscale_clip: None,
             models: Vec::new(),
             loras: Vec::new(),
+            checkpoints: Vec::new(),
             matches: Vec::new(),
             lists_asked: false,
             running: false,
@@ -251,6 +321,7 @@ impl AiCreatePane {
         self.started = None;
         self.progress = 0.0;
         self.stage.clear();
+        self.frame_ratio = None;
         self.references = [None, None, None, None];
         self.first_frame = None;
         self.last_frame = None;
@@ -279,6 +350,14 @@ impl AiCreatePane {
             image_loras: prefs_of(&self.image_loras),
             image_ratio: self.image_ratio,
             image_megapixels: self.image_mp,
+            music_description: self.music_description.clone(),
+            music_lyrics: self.music_lyrics.clone(),
+            music_model: self.music_model.clone(),
+            music_seconds: comfy::MUSIC_DURATIONS[self.music_seconds.min(6)],
+            music_style: self.music_style.clone(),
+            enhance_address: self.enhance_address.clone(),
+            enhance_model: self.enhance_model.clone(),
+            enhance_detail: self.enhance_detail,
             placement: self.placement,
         };
         studio.prefs.save(&studio.host.dirs);
@@ -375,8 +454,14 @@ impl AiCreatePane {
                 .collect(),
             first_frame: self.first_frame.as_ref().map(|slot| slot.path.clone()),
             last_frame: self.last_frame.as_ref().map(|slot| slot.path.clone()),
-            frame_size: governing.and_then(|slot| slot.size),
-            frame_from_video: governing.is_some_and(|slot| slot.from_video),
+            // From a timeline frame, the project's shape governs -
+            // in reference mode too, where no slot would otherwise -
+            // until a shape button is pressed and this is cleared.
+            frame_size: self
+                .frame_ratio
+                .or_else(|| governing.and_then(|slot| slot.size)),
+            frame_from_video: self.frame_ratio.is_some()
+                || governing.is_some_and(|slot| slot.from_video),
             ratio: self.video_ratio,
             megapixels: self.video_mp,
             seconds: comfy::DURATIONS[self.video_seconds.min(5)],
@@ -397,6 +482,38 @@ impl AiCreatePane {
         }
     }
 
+    /// The song ask as it stands.
+    pub fn music_request(&self) -> comfy::MusicRequest {
+        comfy::MusicRequest {
+            description: self.music_description.clone(),
+            lyrics: self.music_lyrics.clone(),
+            model: self.music_model.clone(),
+            seconds: comfy::MUSIC_DURATIONS[self.music_seconds.min(6)],
+            seed: self.seed(),
+        }
+    }
+
+    /// One prompt box's words: 0 video, 1 image, 2 the song
+    /// description, 3 the lyrics.
+    pub fn prompt_of(&self, box_: i32) -> &str {
+        match box_ {
+            1 => &self.image_prompt,
+            2 => &self.music_description,
+            3 => &self.music_lyrics,
+            _ => &self.video_prompt,
+        }
+    }
+
+    /// One prompt box's words, replaced.
+    pub fn set_prompt(&mut self, box_: i32, text: String) {
+        match box_ {
+            1 => self.image_prompt = text,
+            2 => self.music_description = text,
+            3 => self.music_lyrics = text,
+            _ => self.video_prompt = text,
+        }
+    }
+
     /// The page as Slint shows it.
     pub fn data(&self) -> AiCreateData {
         let (vw, vh) = comfy::video_size(&self.video_request());
@@ -410,7 +527,11 @@ impl AiCreatePane {
             video_prompt: self.video_prompt.as_str().into(),
             video_model: self.video_model.as_str().into(),
             video_frames: self.video_frames,
-            video_ratio: self.video_ratio as i32,
+            video_ratio: self
+                .frame_ratio
+                .map(|(w, h)| comfy::nearest_ratio(w, h))
+                .unwrap_or(self.video_ratio) as i32,
+            video_ratio_project: self.frame_ratio.is_some(),
             video_mp: self.video_mp as f32,
             video_seconds: self.video_seconds as i32,
             video_steps: self.video_steps as i32,
@@ -420,6 +541,30 @@ impl AiCreatePane {
             image_ratio: self.image_ratio as i32,
             image_mp: self.image_mp as f32,
             image_size: format!("{iw} × {ih}").into(),
+            music_description: self.music_description.as_str().into(),
+            music_lyrics: self.music_lyrics.as_str().into(),
+            music_model: self.music_model.as_str().into(),
+            music_seconds: self.music_seconds as i32,
+            music_style: self.music_style.as_str().into(),
+            music_count: crate::i18n::tf(
+                "ai.musicCount",
+                &[&(self.music_description.chars().count() + self.music_lyrics.chars().count())],
+            )
+            .into(),
+            music_too_long: self.music_description.chars().count()
+                + self.music_lyrics.chars().count()
+                > comfy::MUSIC_CHAR_LIMIT,
+            enhance_address: self.enhance_address.as_str().into(),
+            enhance_model: self.enhance_model.as_str().into(),
+            enhance_detail: self.enhance_detail as i32,
+            enhance_connection: self.enhance_connection.as_str().into(),
+            enhance_connected: self.enhance_connected,
+            enhance_testing: self.enhance_testing,
+            enhancing: self.enhancing.unwrap_or(-1),
+            enhance_undo_video: self.prompt_before[0].is_some(),
+            enhance_undo_image: self.prompt_before[1].is_some(),
+            enhance_undo_music: self.prompt_before[2].is_some(),
+            enhance_undo_lyrics: self.prompt_before[3].is_some(),
             placement: self.placement as i32,
             seed_random: self.seed_random,
             seed: self.seed_text.as_str().into(),
@@ -466,8 +611,8 @@ impl AiCreatePane {
     pub fn update(&mut self, msg: AiMsg, studio: &mut Studio) {
         match msg {
             AiMsg::TabChanged(tab) => {
-                self.tab = (tab.max(0) as usize).min(2);
-                if self.tab != 2 && self.placement == 3 {
+                self.tab = (tab.max(0) as usize).min(3);
+                if self.tab != 3 && self.placement == 3 {
                     self.placement = 0;
                 }
                 self.save_prefs(studio);
@@ -477,6 +622,7 @@ impl AiCreatePane {
                 if !self.lists_asked {
                     self.lists_asked = true;
                     self.ask_lists();
+                    self.ask_enhance_models();
                 }
             }
             AiMsg::PageShown(shown) => {
@@ -484,6 +630,7 @@ impl AiCreatePane {
                 if shown && !self.lists_asked {
                     self.lists_asked = true;
                     self.ask_lists();
+                    self.ask_enhance_models();
                 }
             }
             AiMsg::AddressEdited(text) => {
@@ -513,13 +660,16 @@ impl AiCreatePane {
                 self.message = t("ai.refreshingLists");
                 self.message_error = false;
             }
-            AiMsg::Lists(models, loras) => {
+            AiMsg::Lists(models, loras, checkpoints) => {
                 let (found_m, found_l) = (models.len(), loras.len());
                 if !models.is_empty() {
                     self.models = models;
                 }
                 if !loras.is_empty() {
                     self.loras = loras;
+                }
+                if !checkpoints.is_empty() {
+                    self.checkpoints = checkpoints;
                 }
                 if found_m > 0 || found_l > 0 {
                     self.connected = true;
@@ -532,8 +682,26 @@ impl AiCreatePane {
                 }
             }
             AiMsg::Search(kind, query) => {
-                let list = if kind == 1 { &self.loras } else { &self.models };
                 let query = query.trim().to_lowercase();
+                if kind == 3 {
+                    // A style is found by its name or its category.
+                    self.matches = comfy::MUSIC_STYLES
+                        .iter()
+                        .filter(|(category, name, _)| {
+                            query.is_empty()
+                                || name.to_lowercase().contains(&query)
+                                || category.to_lowercase().contains(&query)
+                        })
+                        .map(|(_, name, _)| (*name).to_owned())
+                        .collect();
+                    return;
+                }
+                let list = match kind {
+                    1 => &self.loras,
+                    2 => &self.checkpoints,
+                    4 => &self.enhance_models,
+                    _ => &self.models,
+                };
                 self.matches = list
                     .iter()
                     .filter(|name| query.is_empty() || name.to_lowercase().contains(&query))
@@ -542,18 +710,15 @@ impl AiCreatePane {
                     .collect();
             }
             AiMsg::PromptEdited(tab, text) => {
-                if tab == 1 {
-                    self.image_prompt = text;
-                } else {
-                    self.video_prompt = text;
-                }
+                // 0 video, 1 image, 2 the song description, 3 lyrics.
+                self.set_prompt(tab, text);
                 self.save_prefs(studio);
             }
             AiMsg::ModelPicked(tab, name) => {
-                if tab == 1 {
-                    self.image_model = name;
-                } else {
-                    self.video_model = name;
+                match tab {
+                    1 => self.image_model = name,
+                    2 => self.music_model = name,
+                    _ => self.video_model = name,
                 }
                 self.save_prefs(studio);
             }
@@ -606,6 +771,9 @@ impl AiCreatePane {
                 if tab == 1 {
                     self.image_ratio = index;
                 } else {
+                    // A shape button actually pressed: the hand pick
+                    // takes over from the project's shape.
+                    self.frame_ratio = None;
                     self.video_ratio = index;
                 }
                 self.save_prefs(studio);
@@ -624,6 +792,87 @@ impl AiCreatePane {
                 self.video_seconds = (index.max(0) as usize).min(5);
                 self.save_prefs(studio);
             }
+            AiMsg::MusicStylePicked(name) => {
+                // The style's words fill the description box, which
+                // stays editable; picking one never touches lyrics.
+                if let Some((_, _, words)) = comfy::MUSIC_STYLES
+                    .iter()
+                    .find(|(_, held, _)| *held == name)
+                {
+                    self.music_description = (*words).to_owned();
+                    self.music_style = name;
+                    self.save_prefs(studio);
+                }
+            }
+            AiMsg::MusicSecondsChanged(index) => {
+                self.music_seconds = (index.max(0) as usize).min(6);
+                self.save_prefs(studio);
+            }
+            AiMsg::Enhance(box_) => self.enhance(box_),
+            AiMsg::EnhanceDone(box_, result) => {
+                self.enhancing = None;
+                match *result {
+                    Ok(words) if !words.trim().is_empty() => {
+                        // The old words are kept, so Undo puts them
+                        // back; a failure below changes nothing.
+                        let at = box_.clamp(0, 3) as usize;
+                        self.prompt_before[at] = Some(self.prompt_of(box_).to_owned());
+                        self.set_prompt(box_, words);
+                        self.message = t("ai.enhanced");
+                        self.message_error = false;
+                        self.save_prefs(studio);
+                    }
+                    Ok(_) => {
+                        self.message = t("ai.enhanceEmpty");
+                        self.message_error = true;
+                    }
+                    Err(error) => {
+                        self.message = error;
+                        self.message_error = true;
+                    }
+                }
+            }
+            AiMsg::EnhanceUndo(box_) => {
+                let at = box_.clamp(0, 3) as usize;
+                if let Some(words) = self.prompt_before[at].take() {
+                    self.set_prompt(box_, words);
+                    self.save_prefs(studio);
+                }
+            }
+            AiMsg::EnhanceDetailChanged(index) => {
+                self.enhance_detail = (index.max(0) as usize).min(2);
+                self.save_prefs(studio);
+            }
+            AiMsg::EnhanceAddressEdited(text) => {
+                self.enhance_address = text;
+                self.enhance_connected = false;
+                self.enhance_connection.clear();
+                self.save_prefs(studio);
+            }
+            AiMsg::EnhanceModelPicked(name) => {
+                self.enhance_model = name;
+                self.save_prefs(studio);
+            }
+            AiMsg::EnhanceTest => self.test_enhancer(),
+            AiMsg::EnhanceTested(result) => {
+                self.enhance_testing = false;
+                match *result {
+                    Ok(words) => {
+                        self.enhance_connected = true;
+                        self.enhance_connection = words;
+                        self.ask_enhance_models();
+                    }
+                    Err(error) => {
+                        self.enhance_connected = false;
+                        self.enhance_connection = error;
+                    }
+                }
+            }
+            AiMsg::EnhanceModels(models) => {
+                if !models.is_empty() {
+                    self.enhance_models = models;
+                }
+            }
             AiMsg::StepsChanged(index) => {
                 self.video_steps = (index.max(0) as usize).min(1);
                 self.save_prefs(studio);
@@ -635,6 +884,9 @@ impl AiCreatePane {
             AiMsg::SeedRandomChanged(random) => self.seed_random = random,
             AiMsg::SeedEdited(text) => self.seed_text = text,
             AiMsg::SlotFilePicked(slot, path) => {
+                // A picture chosen by hand is not a timeline frame;
+                // the hand-picked shape stands again.
+                self.frame_ratio = None;
                 let source = AiSource {
                     name: path
                         .file_name()
@@ -650,6 +902,7 @@ impl AiCreatePane {
                 self.message.clear();
             }
             AiMsg::SlotBin(slot, index) => {
+                self.frame_ratio = None;
                 let images = Self::bin_images(studio);
                 if let Some((_, source)) = images.into_iter().nth(index.max(0) as usize)
                     && let Some(held) = self.slot_mut(slot)
@@ -664,6 +917,11 @@ impl AiCreatePane {
                     // The mode the slot belongs to, so the picture
                     // is not hidden in the other mode's slots.
                     self.video_frames = slot >= 4;
+                    // Made from a timeline frame: the project's
+                    // shape governs until a shape button is pressed.
+                    if let Some(size) = source.size {
+                        self.frame_ratio = Some(size);
+                    }
                     if let Some(held) = self.slot_mut(slot) {
                         *held = Some(source);
                     }
@@ -678,6 +936,7 @@ impl AiCreatePane {
                 }
             },
             AiMsg::SlotClear(slot) => {
+                self.frame_ratio = None;
                 if let Some(held) = self.slot_mut(slot) {
                     *held = None;
                 }
