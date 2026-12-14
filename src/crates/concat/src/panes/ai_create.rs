@@ -1145,7 +1145,7 @@ impl AiCreatePane {
                 let id = payload.strip_prefix("media:").unwrap_or_default();
                 let found = doc_view::bin(studio.doc())
                     .find(|(held, _)| held.to_string() == id)
-                    .map(|(_, item)| (item.kind, item.name.clone(), item.path.clone(), item.size));
+                    .map(|(_, item)| (item.kind.clone(), item.name.clone(), item.path.clone(), item.size));
                 match found {
                     Some((MediaKind::Image, name, path, size)) => {
                         self.frame_ratio = None;

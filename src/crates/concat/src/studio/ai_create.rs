@@ -1025,7 +1025,7 @@ impl Studio {
                 return;
             }
         }
-        let mut pane = std::mem::take(&mut self.ai);
+        let pane = std::mem::take(&mut self.ai);
         pane.save_prefs(self);
         self.ai = pane;
         self.notify(&t("ai.promptBack"), false);
