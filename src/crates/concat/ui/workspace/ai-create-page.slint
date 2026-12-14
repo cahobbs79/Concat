@@ -75,6 +75,13 @@ export struct AiCreateData {
     enhance-connection: string,
     enhance-connected: bool,
     enhance-testing: bool,
+    /// Whether Enhance looks at the pictures in the slots.
+    enhance-look: bool,
+    /// The desktop model picker is up on the app server.
+    enhance-picking: bool,
+    /// The picked model was picked by hand from a file, so it
+    /// can be taken off the list.
+    enhance-model-manual: bool,
     /// The prompt box being enhanced, or -1.
     enhancing: int,
     /// A stop was asked; the enhance is landing.
@@ -143,6 +150,9 @@ export global AiCreate {
     callback enhance-address-edited(text: string);
     callback enhance-model-picked(name: string);
     callback enhance-test();
+    callback enhance-look-changed(look: bool);
+    callback enhance-pick-file();
+    callback enhance-remove-model();
     callback steps-changed(index: int);
     callback placement-changed(index: int);
     callback seed-random-changed(random: bool);
@@ -580,6 +590,24 @@ component EnhanceRow inherits HorizontalLayout {
         clicked => { AiCreate.enhance-undo(root.box-index); }
     }
     Rectangle { horizontal-stretch: 1; }
+    // The picture boxes: whether Enhance looks at the pictures
+    // in the slots, the way the platform page asks.
+    if root.box-index < 2: HorizontalLayout {
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            Switch {
+                checked: AiCreate.data.enhance-look;
+                toggled(on) => { AiCreate.enhance-look-changed(on); }
+            }
+        }
+        Text {
+            text: I18n.t("ai.enhanceLook");
+            color: Theme.fg-muted;
+            font-size: Theme.fs;
+            vertical-alignment: center;
+        }
+    }
 }
 
 /// The page itself.

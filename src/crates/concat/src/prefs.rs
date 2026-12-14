@@ -650,6 +650,8 @@ pub struct AiPrefs {
     pub enhance_model: String,
     /// How much enhancing adds: 0 a little, 1 a lot, 2 maximum.
     pub enhance_detail: usize,
+    /// Whether Enhance looks at the pictures in the slots.
+    pub enhance_look: bool,
     /// Where a made file lands: 0 the bin, 1 inserted at the playhead,
     /// 2 on a new track at the playhead, 3 swapped into the clip an
     /// upscale was asked from.
@@ -694,6 +696,7 @@ impl Default for AiPrefs {
             enhance_address: concat_host::prompt_enhance::DEFAULT_ADDRESS.to_owned(),
             enhance_model: String::new(),
             enhance_detail: 1,
+            enhance_look: true,
             placement: 0,
         }
     }

@@ -2868,6 +2868,15 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         page.on_enhance_test(on_window!(|state| {
             state.handle(Msg::AiCreate(AiMsg::EnhanceTest));
         }));
+        page.on_enhance_look_changed(on_window!(|state, look: bool| {
+            state.handle(Msg::AiCreate(AiMsg::EnhanceLookChanged(look)));
+        }));
+        page.on_enhance_pick_file(on_window!(|state| {
+            state.handle(Msg::AiCreate(AiMsg::EnhancePickFile));
+        }));
+        page.on_enhance_remove_model(on_window!(|state| {
+            state.handle(Msg::AiCreate(AiMsg::EnhanceRemoveModel));
+        }));
         page.on_placement_changed(on_window!(|state, index: i32| {
             state.handle(Msg::AiCreate(AiMsg::PlacementChanged(index)));
         }));

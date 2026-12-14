@@ -1196,6 +1196,22 @@ export component SettingsDialog inherits Sheet {
                             picked(name) => { AiCreate.enhance-model-picked(name); }
                         }
                     }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle { width: 92px; }
+                        Button {
+                            label: AiCreate.data.enhance-picking
+                                ? I18n.t("ai.pickingModel")
+                                : I18n.t("ai.selectModelFile");
+                            enabled: !AiCreate.data.enhance-picking;
+                            clicked => { AiCreate.enhance-pick-file(); }
+                        }
+                        if AiCreate.data.enhance-model-manual: Button {
+                            label: I18n.t("ai.removeModel");
+                            clicked => { AiCreate.enhance-remove-model(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
                     if AiCreate.data.enhance-connection != "": Text {
                         text: AiCreate.data.enhance-connection;
                         color: AiCreate.data.enhance-connected

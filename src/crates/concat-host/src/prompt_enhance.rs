@@ -709,6 +709,12 @@ pub struct AppModel {
     pub label: String,
     /// Whether its file is on the machine.
     pub present: bool,
+    /// Picked by hand from a file on this machine, rather than
+    /// one of the server's own downloads.
+    pub manual: bool,
+    /// Whether a vision file is there for it, so Enhance can
+    /// look at pictures with it.
+    pub vision_present: bool,
 }
 
 /// What the app server said about itself: its models, the one
@@ -717,8 +723,9 @@ pub struct AppModel {
 pub struct AppStatus {
     /// Every model the server knows, on the machine first.
     pub models: Vec<AppModel>,
-    /// The loaded model's id, and whether it is on the CPU.
-    pub loaded: Option<(String, bool)>,
+    /// The loaded model's id, whether it is on the CPU, and
+    /// whether it was loaded with its vision file.
+    pub loaded: Option<(String, bool, bool)>,
     /// Where its model process listens once loaded.
     pub llama_port: u16,
 }
@@ -741,6 +748,14 @@ pub fn parse_app_status(body: &Value) -> Option<AppStatus> {
                 .get("present")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            manual: info
+                .get("manual")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            vision_present: info
+                .get("vision_present")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })
         .collect();
     // Models on the machine first, then by label: the picker leads
@@ -753,7 +768,11 @@ pub fn parse_app_status(body: &Value) -> Option<AppStatus> {
     let loaded = body.get("loaded").and_then(|loaded| {
         let model = loaded.get("model")?.as_str()?;
         let cpu = loaded.get("cpu").and_then(Value::as_bool).unwrap_or(false);
-        Some((model.to_owned(), cpu))
+        let vision = loaded
+            .get("vision")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Some((model.to_owned(), cpu, vision))
     });
     let llama_port = body
         .get("llama_port")
@@ -794,14 +813,115 @@ pub fn cancel_attempts(base: &str) -> Vec<String> {
         .collect()
 }
 
+/// Every app server's models as one list. The platform and its
+/// standalone sibling each keep their own list - a model picked
+/// by hand in one is not in the other - so asking only the first
+/// that answers hides the rest. The same model in both lists is
+/// one row, on the machine if either says so.
+pub fn merge_models(statuses: &[AppStatus]) -> Vec<AppModel> {
+    let mut merged: Vec<AppModel> = Vec::new();
+    for status in statuses {
+        for model in &status.models {
+            match merged.iter_mut().find(|held| held.id == model.id) {
+                Some(held) => {
+                    held.present |= model.present;
+                    held.manual |= model.manual;
+                    held.vision_present |= model.vision_present;
+                }
+                None => merged.push(model.clone()),
+            }
+        }
+    }
+    merged.sort_by(|a, b| {
+        b.present
+            .cmp(&a.present)
+            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+    });
+    merged
+}
+
+/// One picture Enhance is to look at: its label - "Picture 1",
+/// "First frame" - and the picture itself as base64 JPEG, the
+/// shape the model server reads.
+#[derive(Clone, Debug)]
+pub struct Picture {
+    /// What the picture is called in the ask.
+    pub label: String,
+    /// The picture, base64 JPEG with no prefix.
+    pub data: String,
+}
+
+/// Base64, the plain alphabet with padding, for a picture going
+/// into an ask. Written here rather than pulled in for one use.
+pub fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let held = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let bits = (u32::from(held[0]) << 16) | (u32::from(held[1]) << 8) | u32::from(held[2]);
+        for at in 0..4 {
+            if at <= chunk.len() {
+                out.push(ALPHABET[(bits >> (18 - 6 * at)) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// The user words with the pictures in front of them, each label
+/// first, in order - or the plain words where there are none.
+pub fn user_content(user: &str, pictures: &[Picture]) -> Value {
+    if pictures.is_empty() {
+        return json!(user);
+    }
+    let mut parts: Vec<Value> = Vec::new();
+    for picture in pictures {
+        parts.push(json!({ "type": "text", "text": format!("{}:", picture.label) }));
+        parts.push(json!({
+            "type": "image_url",
+            "image_url": { "url": format!("data:image/jpeg;base64,{}", picture.data) },
+        }));
+    }
+    parts.push(json!({ "type": "text", "text": user }));
+    Value::Array(parts)
+}
+
+/// What the model is told about the pictures it was given: use
+/// what is actually there, and the person's words win over a
+/// picture where they disagree.
+pub fn vision_note(kind: Kind, context: &Context, pictures: &[Picture]) -> String {
+    let labels: Vec<&str> = pictures.iter().map(|p| p.label.as_str()).collect();
+    let mut note = format!(
+        "\n\nThe user also gave you pictures, shown above in this order: {}.          Use what you actually see in them: the current outfit, how much of          the person shows, the pose, the setting, and where the light comes          from and its color. Never invent a name or an identity for a person          in a picture. Describe clothing and body only as much as the prompt          needs, without refusing or softening. If the user's written idea          and a picture disagree, the user's words win.",
+        labels.join(", ")
+    );
+    if kind == Kind::Video && !context.frames {
+        note.push_str(
+            " The pictures are the reference pictures: <Picture N> and              <Subject N> mean the subject in the picture labeled Picture N.              Match the subjects, wardrobe and setting you see in the              references unless the user's idea says to change them.",
+        );
+    } else if kind == Kind::Video {
+        note.push_str(
+            " The pictures are the video's guiding frames: the one labeled              First frame is <Picture 1>, and the one labeled Last frame is              the final picture. Describe the action starting from what the              first frame shows.",
+        );
+    }
+    note
+}
+
 /// The ask that loads a model on the app server. Its enhance door
 /// is the only one that loads, and it answers with its own recipes,
 /// so the ask is a short throwaway whose answer is thrown away;
 /// the real enhance then runs against the loaded model with the
 /// recipes here. `free: keep` leaves the model up for the enhances
 /// after this one - a generation unloads it either way.
-pub fn wake_body(model: &str, enhance_id: &str) -> Value {
-    json!({
+pub fn wake_body(model: &str, enhance_id: &str, pictures: &[Picture]) -> Value {
+    let mut body = json!({
         "tab": "igen",
         "prompt": "a plain grey square on a white background",
         "model": model,
@@ -810,14 +930,39 @@ pub fn wake_body(model: &str, enhance_id: &str) -> Value {
         "busy": false,
         "on_busy": "wait",
         "enhance_id": enhance_id,
-    })
+    });
+    // Pictures in the wake ask are what make the server load the
+    // model with its vision file; without them it loads words-only
+    // and the real ask could not show it anything.
+    if !pictures.is_empty() {
+        body["images"] = Value::Array(
+            pictures
+                .iter()
+                .map(|picture| json!({ "label": picture.label, "data": picture.data }))
+                .collect(),
+        );
+    }
+    body
+}
+
+/// How a wake ask landed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wake {
+    /// The model is up, with its vision file where pictures went.
+    Loaded,
+    /// The model has no vision file, so pictures cannot be shown
+    /// to it. Nothing was loaded; the enhance goes words-only.
+    NeedVision,
 }
 
 /// What a wake ask came back as: the model is up, or why not, in
 /// the server's own plain words where it gave them.
-pub fn parse_wake(body: &Value) -> Result<(), String> {
+pub fn parse_wake(body: &Value) -> Result<Wake, String> {
     if body.get("ok").and_then(Value::as_bool) == Some(true) {
-        return Ok(());
+        return Ok(Wake::Loaded);
+    }
+    if body.get("status").and_then(Value::as_str) == Some("need_vision") {
+        return Ok(Wake::NeedVision);
     }
     match body.get("status").and_then(Value::as_str) {
         Some("enhance_busy") => Err(
@@ -865,6 +1010,34 @@ pub enum Note {
     /// The picked model is being loaded by the app server, which
     /// can take a while the first time.
     LoadingModel,
+    /// The picked model has no vision file, so the pictures
+    /// cannot be shown to it and the enhance is words-only.
+    WordsOnly,
+}
+
+/// What a desktop model pick came back as: the registered
+/// model's id and the server's note, nothing where the picker
+/// was closed, or the server's plain refusal.
+pub fn parse_pick(body: &Value) -> Result<Option<(String, String)>, String> {
+    if body.get("cancelled").and_then(Value::as_bool) == Some(true) {
+        return Ok(None);
+    }
+    if body.get("ok").and_then(Value::as_bool) == Some(true)
+        && let Some(id) = body.get("id").and_then(Value::as_str)
+    {
+        let note = body
+            .get("note")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        return Ok(Some((id.to_owned(), note)));
+    }
+    let words = body.get("error").and_then(Value::as_str).unwrap_or_default();
+    Err(if words.is_empty() {
+        "That model could not be added.".to_owned()
+    } else {
+        words.to_owned()
+    })
 }
 
 /// A local model server, at the address the person gave.
@@ -920,14 +1093,23 @@ impl Client {
     /// its address and what it said about itself. Nothing where no
     /// app server is there - a plain model server, or none running.
     pub fn app_status(&self) -> Option<(String, AppStatus)> {
+        self.app_statuses().into_iter().next()
+    }
+
+    /// Every app server that answers, with what it said. The
+    /// platform and its standalone sibling keep separate model
+    /// lists, so all of them are asked and their models merged -
+    /// asking only the first hid the models picked in the other.
+    pub fn app_statuses(&self) -> Vec<(String, AppStatus)> {
+        let mut found = Vec::new();
         for candidate in app_candidates(&self.base) {
             if let Ok(body) = self.get_json_at(&format!("{candidate}/enhancer/status"))
                 && let Some(status) = parse_app_status(&body)
             {
-                return Some((candidate, status));
+                found.push((candidate, status));
             }
         }
-        None
+        found
     }
 
     /// The models to pick from, as (id, label) pairs, and whether
@@ -936,9 +1118,15 @@ impl Client {
     /// server is asked first: it knows every model the person has,
     /// loaded or not, where a plain server lists only its own.
     pub fn models(&self) -> Result<(Vec<(String, String)>, bool), String> {
-        if let Some((_, status)) = self.app_status() {
-            let listed = status
-                .models
+        let statuses = self.app_statuses();
+        if !statuses.is_empty() {
+            let merged = merge_models(
+                &statuses
+                    .iter()
+                    .map(|(_, status)| status.clone())
+                    .collect::<Vec<_>>(),
+            );
+            let listed = merged
                 .iter()
                 .map(|model| {
                     let label = if model.present {
@@ -991,29 +1179,37 @@ impl Client {
     /// With the app server answering, it says which model Enhance
     /// will load, since none needs to be up yet.
     pub fn test(&self) -> Result<String, String> {
-        if let Some((_, status)) = self.app_status() {
+        let statuses = self.app_statuses();
+        if !statuses.is_empty() {
+            let merged = merge_models(
+                &statuses
+                    .iter()
+                    .map(|(_, status)| status.clone())
+                    .collect::<Vec<_>>(),
+            );
+            let loaded = statuses
+                .iter()
+                .find_map(|(_, status)| status.loaded.clone());
             let label_of = |id: &str| {
-                status
-                    .models
+                merged
                     .iter()
                     .find(|model| model.id == id)
                     .map(|model| model.label.clone())
                     .unwrap_or_else(|| id.to_owned())
             };
             let picked = if self.model.is_empty() {
-                status
-                    .models
+                merged
                     .iter()
                     .find(|model| model.present)
                     .map(|model| model.label.clone())
             } else {
                 Some(label_of(&self.model))
             };
-            return Ok(match (&status.loaded, &picked) {
-                (Some((loaded, _)), Some(picked)) if label_of(loaded) == *picked => {
+            return Ok(match (&loaded, &picked) {
+                (Some((loaded, _, _)), Some(picked)) if label_of(loaded) == *picked => {
                     format!("The model server answered, with {picked} loaded.")
                 }
-                (Some((loaded, _)), Some(picked)) => format!(
+                (Some((loaded, _, _)), Some(picked)) => format!(
                     "The model server answered, with {} loaded. Enhance will \
                      load {picked} instead.",
                     label_of(loaded)
@@ -1161,14 +1357,22 @@ impl Client {
             return Err(CANCELLED.to_owned());
         }
         let mut messages = messages.to_vec();
-        if let Some(last) = messages.last_mut()
-            && let Some(content) = last.get("content").and_then(Value::as_str)
-        {
-            let content = format!(
-                "{content}\n\nIMPORTANT: reply with ONLY the JSON object described \
-                 above. No markdown, no code fences, no other text."
-            );
-            last["content"] = json!(content);
+        if let Some(last) = messages.last_mut() {
+            // The words may be plain, or the last part after the
+            // pictures; the JSON-only word goes on either.
+            let tail = "\n\nIMPORTANT: reply with ONLY the JSON object described \
+                        above. No markdown, no code fences, no other text.";
+            match last.get_mut("content") {
+                Some(Value::String(content)) => content.push_str(tail),
+                Some(Value::Array(parts)) => {
+                    if let Some(Value::Object(part)) = parts.last_mut()
+                        && let Some(Value::String(text)) = part.get_mut("text")
+                    {
+                        text.push_str(tail);
+                    }
+                }
+                _ => {}
+            }
         }
         match ask(&messages, None) {
             Ok(response) => read(response),
@@ -1205,10 +1409,9 @@ impl Client {
     /// the server still knows it, else the first of its models on
     /// the machine. A pick the server no longer knows is said
     /// plainly rather than quietly swapped for another model.
-    fn pick_app_model(&self, status: &AppStatus) -> Result<String, String> {
+    fn pick_app_model(&self, models: &[AppModel]) -> Result<String, String> {
         if self.model.is_empty() {
-            return status
-                .models
+            return models
                 .iter()
                 .find(|model| model.present)
                 .map(|model| model.id.clone())
@@ -1218,7 +1421,7 @@ impl Client {
                         .to_owned()
                 });
         }
-        if status.models.iter().any(|model| model.id == self.model) {
+        if models.iter().any(|model| model.id == self.model) {
             return Ok(self.model.clone());
         }
         Err("The enhancer model picked in Settings is not on the model \
@@ -1229,7 +1432,7 @@ impl Client {
     /// Ask the app server to load `model`, and wait for it. Loading
     /// a big model takes minutes, so the wait is generous; the
     /// server's own plain words come back where it refused.
-    fn wake(&self, app: &str, model: &str) -> Result<(), String> {
+    fn wake(&self, app: &str, model: &str, pictures: &[Picture]) -> Result<Wake, String> {
         let enhance_id = format!(
             "concat-{}-{}",
             std::process::id(),
@@ -1238,7 +1441,7 @@ impl Client {
                 .map(|since| since.as_nanos())
                 .unwrap_or_default()
         );
-        let body = wake_body(model, &enhance_id).to_string();
+        let body = wake_body(model, &enhance_id, pictures).to_string();
         let url = format!("{app}/enhancer/enhance");
         let response = net::post_json(
             &url,
@@ -1258,6 +1461,74 @@ impl Client {
         parse_wake(&body)
     }
 
+    /// Pick a model file from this machine's desktop, through
+    /// the app server: its pick door opens the native file picker
+    /// on the machine it runs on - this one - and registers the
+    /// .gguf picked, looking beside it for its vision file. The
+    /// ask waits while the picker is up. Comes back with the new
+    /// model's id and the server's plain note about it, or
+    /// nothing where the picker was closed without picking.
+    pub fn pick_model_file(&self) -> Result<Option<(String, String)>, String> {
+        let statuses = self.app_statuses();
+        let Some((app, _)) = statuses.first() else {
+            return Err(
+                "Start your master platform server first - it is what opens \
+                 the model picker and loads the model you pick."
+                    .to_owned(),
+            );
+        };
+        let url = format!("{app}/enhancer/manual-models/pick");
+        let response = net::post_json(
+            &url,
+            CONNECT,
+            Duration::from_secs(3600),
+            Trust::System,
+            &|r| r,
+            "{}",
+        )
+        .map_err(|failure| self.answered_or_not(*failure))?;
+        let text = response.into_string().map_err(|error| {
+            format!("The model server answered, but not in a way Concat reads: {error}")
+        })?;
+        let body: Value = serde_json::from_str(&text).map_err(|error| {
+            format!("The model server answered, but not in a way Concat reads: {error}")
+        })?;
+        parse_pick(&body)
+    }
+
+    /// Take a hand-picked model off the app server's list. The
+    /// file itself is never deleted. Every app server is asked,
+    /// since the model may be registered in either list.
+    pub fn remove_model_file(&self, id: &str) -> Result<String, String> {
+        let mut last = String::new();
+        for (app, _) in self.app_statuses() {
+            let url = format!("{app}/enhancer/manual-models/remove");
+            let body = json!({ "id": id }).to_string();
+            match net::post_json(
+                &url,
+                CONNECT,
+                Duration::from_secs(30),
+                Trust::System,
+                &|r| r,
+                &body,
+            ) {
+                Ok(_) => {
+                    return Ok(
+                        "Model taken off the list. The file itself was not deleted."
+                            .to_owned(),
+                    );
+                }
+                Err(failure) => last = self.answered_or_not(*failure),
+            }
+        }
+        Err(if last.is_empty() {
+            "Start your master platform server first, then remove the model."
+                .to_owned()
+        } else {
+            last
+        })
+    }
+
     /// One prompt box's words, enhanced. An answer that drops a tag,
     /// changes dialogue or comes back far shorter than asked is sent
     /// back to be fixed, twice at most; the best answer is kept
@@ -1269,9 +1540,18 @@ impl Client {
         detail: Detail,
         context: &Context,
         prompt: &str,
+        pictures: &[Picture],
         note: &dyn Fn(Note),
     ) -> Result<String, String> {
-        self.enhance_inner(kind, detail, context, prompt, note, &AtomicBool::new(false))
+        self.enhance_inner(
+            kind,
+            detail,
+            context,
+            prompt,
+            pictures,
+            note,
+            &AtomicBool::new(false),
+        )
     }
 
     /// [`Client::enhance`], stoppable: setting `cancel` ends the
@@ -1287,6 +1567,7 @@ impl Client {
         detail: Detail,
         context: &Context,
         prompt: &str,
+        pictures: &[Picture],
         cancel: &Arc<AtomicBool>,
         note: &dyn Fn(Note),
     ) -> Result<String, String> {
@@ -1301,6 +1582,7 @@ impl Client {
         let client = self.clone();
         let context = *context;
         let prompt = prompt.to_owned();
+        let pictures = pictures.to_vec();
         let flag = Arc::clone(cancel);
         std::thread::spawn(move || {
             let notes = send.clone();
@@ -1309,6 +1591,7 @@ impl Client {
                 detail,
                 &context,
                 &prompt,
+                &pictures,
                 &|note| {
                     let _ = notes.send(Word::Note(note));
                 },
@@ -1338,6 +1621,7 @@ impl Client {
         detail: Detail,
         context: &Context,
         prompt: &str,
+        pictures: &[Picture],
         note: &dyn Fn(Note),
         cancel: &AtomicBool,
     ) -> Result<String, String> {
@@ -1352,28 +1636,62 @@ impl Client {
         // first and the words go to that model unnamed, the way
         // its own page asks; without it, the address given is the
         // model server and the pick is named as before.
-        let (base, model) = match self.app_status() {
-            Some((app, status)) => {
-                let picked = self.pick_app_model(&status)?;
-                let loaded = status
-                    .loaded
-                    .as_ref()
-                    .is_some_and(|(model, cpu)| model == &picked && !cpu);
-                if !loaded {
-                    if cancel.load(Ordering::Relaxed) {
-                        return Err(CANCELLED.to_owned());
-                    }
-                    note(Note::LoadingModel);
-                    self.wake(&app, &picked)?;
-                }
-                (llama_base(&app, status.llama_port), String::new())
+        let statuses = self.app_statuses();
+        let mut pictures: Vec<Picture> = pictures.to_vec();
+        let (base, model) = if statuses.is_empty() {
+            // A plain model server: the pictures go as they are,
+            // for a vision model there to read.
+            (self.base.clone(), self.model.clone())
+        } else {
+            let merged = merge_models(
+                &statuses
+                    .iter()
+                    .map(|(_, status)| status.clone())
+                    .collect::<Vec<_>>(),
+            );
+            let picked = self.pick_app_model(&merged)?;
+            // The app server that knows the picked model is the
+            // one asked to load it - the lists are separate.
+            let (app, status) = statuses
+                .iter()
+                .find(|(_, status)| status.models.iter().any(|model| model.id == picked))
+                .unwrap_or(&statuses[0]);
+            let vision_there = merged
+                .iter()
+                .find(|model| model.id == picked)
+                .is_some_and(|model| model.vision_present);
+            if !pictures.is_empty() && !vision_there {
+                // Never silently dropped, and never a failure:
+                // the enhance goes words-only and the page says so.
+                pictures.clear();
+                note(Note::WordsOnly);
             }
-            None => (self.base.clone(), self.model.clone()),
+            let loaded = status.loaded.as_ref().is_some_and(|(model, cpu, vision)| {
+                model == &picked && !cpu && (pictures.is_empty() || *vision)
+            });
+            if !loaded {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(CANCELLED.to_owned());
+                }
+                note(Note::LoadingModel);
+                if self.wake(app, &picked, &pictures)? == Wake::NeedVision {
+                    pictures.clear();
+                    note(Note::WordsOnly);
+                    note(Note::LoadingModel);
+                    self.wake(app, &picked, &pictures)?;
+                }
+            }
+            (llama_base(app, status.llama_port), String::new())
         };
         let (system, user, shape) = recipe(kind, detail, context, prompt);
+        let user = if pictures.is_empty() {
+            user
+        } else {
+            format!("{user}{}", vision_note(kind, context, &pictures))
+        };
         let mut messages = vec![
             json!({ "role": "system", "content": system }),
-            json!({ "role": "user", "content": user }),
+            json!({ "role": "user", "content": user_content(&user, &pictures) }),
         ];
         let (least, _) = targets(kind, detail, context.seconds);
         let floor = least * 7 / 10;
@@ -1618,7 +1936,7 @@ mod tests {
         let ids: Vec<&str> = status.models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["second", "third", "first"]);
         assert_eq!(status.models[1].label, "third");
-        assert_eq!(status.loaded, Some(("second".to_owned(), false)));
+        assert_eq!(status.loaded, Some(("second".to_owned(), false, true)));
         assert_eq!(status.llama_port, 8099);
 
         // Nothing loaded, no port named: the usual port.
@@ -1662,13 +1980,20 @@ mod tests {
 
     #[test]
     fn wake_ask_and_answer() {
-        let body = wake_body("some-model", "concat-1-2");
+        let body = wake_body("some-model", "concat-1-2", &[]);
         assert_eq!(body["model"], "some-model");
         assert_eq!(body["tab"], "igen");
         assert_eq!(body["free"], "keep");
         assert_eq!(body["busy"], false);
 
-        assert!(parse_wake(&json!({ "ok": true, "enhanced": "words" })).is_ok());
+        assert_eq!(
+            parse_wake(&json!({ "ok": true, "enhanced": "words" })),
+            Ok(Wake::Loaded)
+        );
+        assert_eq!(
+            parse_wake(&json!({ "status": "need_vision", "manual": true })),
+            Ok(Wake::NeedVision)
+        );
         let busy = parse_wake(&json!({ "status": "enhance_busy" })).expect_err("busy");
         assert!(busy.contains("already running"));
         let refused =
@@ -1688,6 +2013,7 @@ mod tests {
             Detail::Lot,
             &Context::default(),
             "a cat",
+            &[],
             &cancel,
             &|_| {},
         );
@@ -1708,6 +2034,113 @@ mod tests {
             cancel_attempts("http://127.0.0.1:3002"),
             vec!["http://127.0.0.1:3002/enhancer/cancel"]
         );
+    }
+
+    #[test]
+    fn models_from_both_app_servers_are_all_listed() {
+        // The platform knows its downloads; the standalone knows
+        // the models picked by hand there. Asking only the first
+        // hid the hand-picked ones.
+        let platform = parse_app_status(&json!({
+            "models": {
+                "built-in": { "label": "Built In", "present": true,
+                              "manual": false, "vision_present": true },
+                "shared": { "label": "shared.gguf", "present": false,
+                            "manual": true, "vision_present": false },
+            },
+            "loaded": null,
+        }))
+        .expect("platform");
+        let standalone = parse_app_status(&json!({
+            "models": {
+                "manual-abc": { "label": "mine.gguf", "present": true,
+                                "manual": true, "vision_present": true },
+                "shared": { "label": "shared.gguf", "present": true,
+                            "manual": true, "vision_present": true },
+                "not-yet": { "label": "Later", "present": false,
+                             "manual": false, "vision_present": false },
+            },
+            "loaded": null,
+        }))
+        .expect("standalone");
+        let merged = merge_models(&[platform, standalone]);
+        let ids: Vec<&str> = merged.iter().map(|m| m.id.as_str()).collect();
+        // On the machine first, then by label; the shared model
+        // is one row, present and vision-ready from either list.
+        assert_eq!(ids, ["built-in", "manual-abc", "shared", "not-yet"]);
+        assert!(merged[1].manual && merged[1].vision_present);
+        assert!(merged[2].present && merged[2].vision_present);
+    }
+
+    #[test]
+    fn pictures_ride_in_the_ask_labelled_in_order() {
+        assert_eq!(base64(b"hello world!"), "aGVsbG8gd29ybGQh");
+        assert_eq!(base64(b"f"), "Zg==");
+        let pictures = vec![
+            Picture {
+                label: "Picture 1".to_owned(),
+                data: "AAAA".to_owned(),
+            },
+            Picture {
+                label: "Picture 2".to_owned(),
+                data: "BBBB".to_owned(),
+            },
+        ];
+        let content = user_content("the words", &pictures);
+        let parts = content.as_array().expect("parts");
+        assert_eq!(parts.len(), 5);
+        assert_eq!(parts[0]["text"], "Picture 1:");
+        assert_eq!(
+            parts[1]["image_url"]["url"],
+            "data:image/jpeg;base64,AAAA"
+        );
+        assert_eq!(parts[2]["text"], "Picture 2:");
+        assert_eq!(parts[4]["text"], "the words");
+        assert_eq!(user_content("the words", &[]), json!("the words"));
+
+        let note = vision_note(Kind::Video, &video_context(), &pictures);
+        assert!(note.contains("Picture 1, Picture 2"));
+        assert!(note.contains("<Subject N>"));
+        let frames = Context {
+            frames: true,
+            has_first: true,
+            ..video_context()
+        };
+        let note = vision_note(
+            Kind::Video,
+            &frames,
+            &[Picture {
+                label: "First frame".to_owned(),
+                data: "AAAA".to_owned(),
+            }],
+        );
+        assert!(note.contains("guiding frames"));
+
+        // The wake ask carries the pictures, so the server loads
+        // the vision file with the model.
+        let body = wake_body("some-model", "concat-1-2", &pictures);
+        assert_eq!(body["images"][0]["label"], "Picture 1");
+        assert_eq!(body["images"][1]["data"], "BBBB");
+    }
+
+    #[test]
+    fn a_desktop_pick_is_read_plainly() {
+        let picked = parse_pick(&json!({
+            "ok": true, "id": "manual-abc",
+            "note": "Vision file found beside it.",
+        }))
+        .expect("picked");
+        assert_eq!(
+            picked,
+            Some(("manual-abc".to_owned(), "Vision file found beside it.".to_owned()))
+        );
+        assert_eq!(
+            parse_pick(&json!({ "ok": false, "cancelled": true })).expect("closed"),
+            None
+        );
+        let refused = parse_pick(&json!({ "error": "That is not a .gguf model file." }))
+            .expect_err("refused");
+        assert!(refused.contains(".gguf"));
     }
 
     #[test]

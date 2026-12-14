@@ -59,6 +59,27 @@ impl AiCreatePane {
             has_last: self.last_frame.is_some(),
         };
         let detail = concat_host::prompt_enhance::Detail::of(self.enhance_detail);
+        // The pictures Enhance is to look at, in slot order, where
+        // the switch is on: the references as Picture 1.. in the
+        // order they are used, or the guiding frames by name.
+        let mut slot_pictures: Vec<(String, std::path::PathBuf)> = Vec::new();
+        if self.enhance_look && box_ == 0 {
+            if self.video_frames {
+                if let Some(slot) = &self.first_frame {
+                    slot_pictures.push(("First frame".to_owned(), slot.path.clone()));
+                }
+                if let Some(slot) = &self.last_frame {
+                    slot_pictures.push(("Last frame".to_owned(), slot.path.clone()));
+                }
+            } else {
+                for slot in self.references.iter().flatten() {
+                    slot_pictures.push((
+                        format!("Picture {}", slot_pictures.len() + 1),
+                        slot.path.clone(),
+                    ));
+                }
+            }
+        }
         let address = self.enhance_address.clone();
         let model = self.enhance_model.clone();
         let comfy_address = self.address.clone();
@@ -83,16 +104,40 @@ impl AiCreatePane {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(concat_host::prompt_enhance::CANCELLED.to_owned());
                 }
+                // Downscaled the way the platform page does -
+                // 1024 on the long side, JPEG - so a frame grab
+                // does not ride at full size. A picture that will
+                // not read is left out rather than failing the
+                // enhance.
+                let pictures: Vec<concat_host::prompt_enhance::Picture> = slot_pictures
+                    .iter()
+                    .filter_map(|(label, path)| {
+                        let image = image::open(path).ok()?;
+                        let image = image.thumbnail(1024, 1024).to_rgb8();
+                        let mut jpeg = std::io::Cursor::new(Vec::new());
+                        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85)
+                            .encode_image(&image)
+                            .ok()?;
+                        Some(concat_host::prompt_enhance::Picture {
+                            label: label.clone(),
+                            data: concat_host::prompt_enhance::base64(jpeg.get_ref()),
+                        })
+                    })
+                    .collect();
                 concat_host::prompt_enhance::Client::new(&address, &model).enhance_cancellable(
                     kind,
                     detail,
                     &context,
                     &prompt,
+                    &pictures,
                     &cancel,
                     &|note| {
                         let words = match note {
                             concat_host::prompt_enhance::Note::LoadingModel => {
                                 t("ai.loadingEnhancerModel")
+                            }
+                            concat_host::prompt_enhance::Note::WordsOnly => {
+                                t("ai.enhanceWordsOnly")
                             }
                         };
                         on_ui(move |studio, _, _| {
@@ -125,6 +170,40 @@ impl AiCreatePane {
             move || concat_host::prompt_enhance::Client::new(&address, &model).test(),
             |studio, _, _, result| {
                 studio.handle(Msg::AiCreate(AiMsg::EnhanceTested(Box::new(result))));
+            },
+        );
+    }
+
+    /// Pick a model file from this machine's desktop: the app
+    /// server opens its native picker here and registers the
+    /// .gguf picked, vision file looked for beside it.
+    pub fn pick_enhance_model(&mut self) {
+        if self.enhance_picking {
+            return;
+        }
+        self.enhance_picking = true;
+        self.enhance_connection = t("ai.pickingModel");
+        let address = self.enhance_address.clone();
+        let model = self.enhance_model.clone();
+        spawn(
+            move || concat_host::prompt_enhance::Client::new(&address, &model).pick_model_file(),
+            |studio, _, _, result| {
+                studio.handle(Msg::AiCreate(AiMsg::EnhancePicked(Box::new(result))));
+            },
+        );
+    }
+
+    /// Take the hand-picked model off the server's list.
+    pub fn remove_enhance_model(&mut self) {
+        let address = self.enhance_address.clone();
+        let model = self.enhance_model.clone();
+        spawn(
+            move || {
+                concat_host::prompt_enhance::Client::new(&address, &model)
+                    .remove_model_file(&model)
+            },
+            |studio, _, _, result| {
+                studio.handle(Msg::AiCreate(AiMsg::EnhanceRemoved(Box::new(result))));
             },
         );
     }

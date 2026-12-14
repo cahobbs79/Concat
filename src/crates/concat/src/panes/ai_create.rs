@@ -109,6 +109,16 @@ pub enum AiMsg {
     /// The words a box held before enhancing, put back.
     EnhanceUndo(i32),
     EnhanceDetailChanged(i32),
+    /// Whether Enhance looks at the pictures in the slots.
+    EnhanceLookChanged(bool),
+    /// Pick a model file from this machine's desktop, through
+    /// the app server's own picker.
+    EnhancePickFile,
+    EnhancePicked(Box<Result<Option<(String, String)>, String>>),
+    /// Take the hand-picked model off the server's list; the
+    /// file itself is never deleted.
+    EnhanceRemoveModel,
+    EnhanceRemoved(Box<Result<String, String>>),
     EnhanceAddressEdited(String),
     EnhanceModelPicked(String),
     EnhanceTest,
@@ -184,6 +194,10 @@ pub struct AiCreatePane {
     pub enhance_connection: String,
     pub enhance_connected: bool,
     pub enhance_testing: bool,
+    /// Whether Enhance looks at the pictures in the slots.
+    pub enhance_look: bool,
+    /// The desktop model picker is up on the app server.
+    pub enhance_picking: bool,
     /// The models the enhancer server listed, as (id, label)
     /// pairs: the picker shows labels, the pick kept is the id.
     pub enhance_models: Vec<(String, String)>,
@@ -298,6 +312,8 @@ impl AiCreatePane {
             enhance_connection: String::new(),
             enhance_connected: false,
             enhance_testing: false,
+            enhance_look: prefs.enhance_look,
+            enhance_picking: false,
             enhance_models: Vec::new(),
             enhancing: None,
             enhance_cancel: Arc::new(AtomicBool::new(false)),
@@ -384,6 +400,7 @@ impl AiCreatePane {
             enhance_address: self.enhance_address.clone(),
             enhance_model: self.enhance_model.clone(),
             enhance_detail: self.enhance_detail,
+            enhance_look: self.enhance_look,
             placement: self.placement,
         };
         studio.prefs.save(&studio.host.dirs);
@@ -593,6 +610,9 @@ impl AiCreatePane {
             enhance_connection: self.enhance_connection.as_str().into(),
             enhance_connected: self.enhance_connected,
             enhance_testing: self.enhance_testing,
+            enhance_look: self.enhance_look,
+            enhance_picking: self.enhance_picking,
+            enhance_model_manual: self.enhance_model.starts_with("manual-"),
             enhancing: self.enhancing.unwrap_or(-1),
             enhance_stopping: self.enhance_stopping,
             enhance_undo_video: self.prompt_before[0].is_some(),
@@ -934,6 +954,50 @@ impl AiCreatePane {
                     .unwrap_or(label);
                 self.save_prefs(studio);
             }
+            AiMsg::EnhanceLookChanged(look) => {
+                self.enhance_look = look;
+                self.save_prefs(studio);
+            }
+            AiMsg::EnhancePickFile => self.pick_enhance_model(),
+            AiMsg::EnhancePicked(result) => {
+                self.enhance_picking = false;
+                match *result {
+                    Ok(Some((id, note))) => {
+                        // The picked model is the pick now, and
+                        // the list is asked again so it shows.
+                        self.enhance_model = id;
+                        self.enhance_connected = true;
+                        self.enhance_connection = if note.is_empty() {
+                            t("ai.modelAdded")
+                        } else {
+                            note
+                        };
+                        self.save_prefs(studio);
+                        self.ask_enhance_models();
+                    }
+                    Ok(None) => {
+                        self.enhance_connection = t("ai.pickCancelled");
+                    }
+                    Err(error) => {
+                        self.enhance_connected = false;
+                        self.enhance_connection = error;
+                    }
+                }
+            }
+            AiMsg::EnhanceRemoveModel => self.remove_enhance_model(),
+            AiMsg::EnhanceRemoved(result) => match *result {
+                Ok(words) => {
+                    self.enhance_model.clear();
+                    self.enhance_connected = true;
+                    self.enhance_connection = words;
+                    self.save_prefs(studio);
+                    self.ask_enhance_models();
+                }
+                Err(error) => {
+                    self.enhance_connected = false;
+                    self.enhance_connection = error;
+                }
+            },
             AiMsg::EnhanceTest => self.test_enhancer(),
             AiMsg::EnhanceTested(result) => {
                 self.enhance_testing = false;
