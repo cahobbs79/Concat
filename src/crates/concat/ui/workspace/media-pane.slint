@@ -17,6 +17,7 @@ import { ContextMenu, MenuItemData } from "../primitives/context-menu.slint";
 import { SourcePreview } from "source-preview.slint";
 import { Sounds, SoundList, VoiceList } from "audio-page.slint";
 import { CaptionsForm, CaptionsSheetData } from "../dialogs/captions.slint";
+import { AiCreate, AiCreatePage } from "ai-create-page.slint";
 
 export { SourcePreview }
 
@@ -33,7 +34,7 @@ export enum MediaKind { video, audio, image }
 /// the row that is highlighted when every import is on, which is why it is a
 /// value here and not the absence of one. `speech` is the Generated group's
 /// shelf: what the editor read aloud, which the Media rows leave out.
-export enum MediaFilter { all, video, audio, images, speech, processed }
+export enum MediaFilter { all, video, audio, images, speech, processed, ai }
 
 export struct MediaItemData {
     id: int,
@@ -1571,6 +1572,7 @@ export component MediaPane inherits Rectangle {
     /// What the editor made, by origin; not in `count-all`.
     in property <int> count-speech;
     in property <int> count-processed;
+    in property <int> count-ai;
     /// how many of the whole bin are selected, not how many of `items` are
     in property <int> selected-count;
     in property <bool> importing;
@@ -1610,6 +1612,9 @@ export component MediaPane inherits Rectangle {
     callback captions-cancel();
     callback captions-import-srt();
     callback captions-export-srt();
+    /// See Editor.ai-jump-token: turn to the AI Create page.
+    in property <int> ai-jump-token;
+    changed ai-jump-token => { root.tab = 10; }
 
     callback import-media();
     callback filter-changed(filter: MediaFilter);
@@ -1697,7 +1702,7 @@ export component MediaPane inherits Rectangle {
     property <int> tab;
     /// The Audio page is up, or not: a drop of sound files on the window
     /// goes into the library while it is.
-    changed tab => { Sounds.shown(root.tab == 8); }
+    changed tab => { Sounds.shown(root.tab == 8); AiCreate.page-shown(root.tab == 10); }
     /// The Audio page's shelf: 0 = Mine, 10 = Voices, 11 = Styles. 1 was
     /// Concat's own sounds, off the page until their list is published (#60).
     property <int> audio-category;
@@ -1849,6 +1854,14 @@ export component MediaPane inherits Rectangle {
                             label: I18n.t("captions.captions");
                             current: root.tab == 9;
                             clicked => { root.tab = 9; }
+                        }
+                        // Beside Captions: making a video or picture with
+                        // the ComfyUI on this machine.
+                        LibraryTab {
+                            glyph: Glyph.wand;
+                            label: I18n.t("ai.title");
+                            current: root.tab == 10;
+                            clicked => { root.tab = 10; }
                         }
                         LibraryTab {
                             glyph: Glyph.sticker;
@@ -2051,6 +2064,13 @@ export component MediaPane inherits Rectangle {
                             current: root.filter == MediaFilter.processed;
                             clicked => { root.narrow(MediaFilter.processed); }
                         }
+                        if root.generated-open: CategoryRow {
+                            height: 24px;
+                            label: I18n.t("ai.shelf");
+                            count: root.count-ai;
+                            current: root.filter == MediaFilter.ai;
+                            clicked => { root.narrow(MediaFilter.ai); }
+                        }
                     }
 
                     // Audio: the user's own sounds.
@@ -2129,6 +2149,34 @@ export component MediaPane inherits Rectangle {
                             label: I18n.t("mediaPane.autoCaptions");
                             current: true;
                             clicked => { }
+                        }
+                    }
+
+                    if root.tab == 10: VerticalLayout {
+                        spacing: 1px;
+                        CategoryHeading {
+                            height: 26px;
+                            title: I18n.t("ai.title");
+                            open: true;
+                            toggled => { }
+                        }
+                        CategoryRow {
+                            height: 24px;
+                            label: I18n.t("ai.video");
+                            current: AiCreate.data.tab == 0;
+                            clicked => { AiCreate.tab-changed(0); }
+                        }
+                        CategoryRow {
+                            height: 24px;
+                            label: I18n.t("ai.image");
+                            current: AiCreate.data.tab == 1;
+                            clicked => { AiCreate.tab-changed(1); }
+                        }
+                        CategoryRow {
+                            height: 24px;
+                            label: I18n.t("ai.upscale");
+                            current: AiCreate.data.tab == 2;
+                            clicked => { AiCreate.tab-changed(2); }
                         }
                     }
 
@@ -2410,6 +2458,8 @@ export component MediaPane inherits Rectangle {
                         ? I18n.t("mediaPane.nothingReadAloudYet")
                         : root.filter == MediaFilter.processed
                         ? I18n.t("mediaPane.nothingRenderedYetRight")
+                        : root.filter == MediaFilter.ai
+                        ? I18n.t("ai.nothingMadeYet")
                         : root.count-all > 0
                         ? I18n.t("mediaPane.nothingKindProject")
                         : I18n.t("mediaPane.dropToImport");
@@ -2529,6 +2579,9 @@ export component MediaPane inherits Rectangle {
                         import-srt => { root.captions-import-srt(); }
                         export-srt => { root.captions-export-srt(); }
                     }
+                }
+                if root.tab == 10: AiCreatePage {
+                    horizontal-stretch: 1;
                 }
                 if root.tab == 1: HorizontalLayout {
                     padding: 8px;

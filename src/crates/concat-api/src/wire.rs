@@ -46,6 +46,8 @@ pub enum MediaOrigin {
     Speech,
     /// A clip's sound rendered as it played.
     Processed,
+    /// Made by the AI Create page, with ComfyUI.
+    Ai,
 }
 
 /// The colour a picture is in.
@@ -207,6 +209,7 @@ impl NewMedia {
             origin: self.origin.map(|origin| match origin {
                 MediaOrigin::Speech => m::MediaOrigin::Speech,
                 MediaOrigin::Processed => m::MediaOrigin::Processed,
+                MediaOrigin::Ai => m::MediaOrigin::Ai,
             }),
             ..m::Media::default()
         })

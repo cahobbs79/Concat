@@ -169,6 +169,7 @@ fn one(build: &mut Build, place: &str, f: &mut Fields<'_>, name: String, kept: &
     let origin = f.str("origin").map(|origin| match origin {
         "speech" => MediaOrigin::Speech,
         "processed" => MediaOrigin::Processed,
+        "ai" => MediaOrigin::Ai,
         other => MediaOrigin::Unknown(build.raw(&Value::String(other.to_owned()))),
     });
     let placeholder = f.bool_or("placeholder", false);

@@ -470,7 +470,7 @@ names!(MediaKind { Video = "video", Audio = "audio", Image = "image" });
 names!(ColorSpace { Sdr = "sdr", Hlg = "hlg", Pq = "pq" });
 names!(ColorRange { Limited = "limited", Full = "full" });
 names!(BeatMarks { Zoom = "zoom", Every = "every", Second = "second", Bar = "bar" });
-names!(MediaOrigin { Speech = "speech", Processed = "processed" });
+names!(MediaOrigin { Speech = "speech", Processed = "processed", Ai = "ai" });
 names!(Take { Whole = "whole", Sound = "sound" });
 names!(Blend {
     Normal = "normal",

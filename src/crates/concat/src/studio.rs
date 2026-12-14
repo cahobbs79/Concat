@@ -62,6 +62,7 @@ fn colour_of_showing(doc: &Doc) -> model::ColorSpace {
     })
 }
 
+mod ai_create;
 mod backdrop;
 mod beats;
 mod consolidate;
@@ -893,6 +894,14 @@ pub struct Models {
     pub caption_cards: Rc<VecModel<crate::ui::CaptionStyleCard>>,
     /// The caption list's rows.
     pub caption_rows: Rc<VecModel<crate::ui::CaptionRowData>>,
+    /// The AI Create page's lists: the picker's matches, its LoRA rows,
+    /// its picture slots, and the bin's pictures and videos by name.
+    pub ai_matches: Rc<VecModel<SharedString>>,
+    pub ai_video_loras: Rc<VecModel<AiLoraData>>,
+    pub ai_image_loras: Rc<VecModel<AiLoraData>>,
+    pub ai_references: Rc<VecModel<AiSlotData>>,
+    pub ai_bin_images: Rc<VecModel<SharedString>>,
+    pub ai_bin_videos: Rc<VecModel<SharedString>>,
 }
 
 impl Models {
@@ -972,6 +981,12 @@ impl Models {
             font_matches: Rc::new(VecModel::default()),
             caption_cards: Rc::new(VecModel::default()),
             caption_rows: Rc::new(VecModel::default()),
+            ai_matches: Rc::new(VecModel::default()),
+            ai_video_loras: Rc::new(VecModel::default()),
+            ai_image_loras: Rc::new(VecModel::default()),
+            ai_references: Rc::new(VecModel::default()),
+            ai_bin_images: Rc::new(VecModel::default()),
+            ai_bin_videos: Rc::new(VecModel::default()),
         }
     }
 }
@@ -1234,6 +1249,9 @@ pub struct Studio {
     /// Bumped to turn the library to the Captions page; see
     /// `Editor.captions-jump-token`.
     pub captions_jump: i32,
+    /// Bumped to turn the library to the AI Create page; see
+    /// `Editor.ai-jump-token`.
+    pub ai_jump: i32,
     /// A look being shown before it is laid down: the filter's id. It is
     /// drawn into the frames the monitor asks for as a layer over the whole
     /// picture, and nowhere else - the timeline does not have it until the
@@ -1333,6 +1351,8 @@ pub struct Studio {
     pub project_sheet: crate::panes::project::ProjectPane,
     pub captions: crate::panes::captions::CaptionsPane,
     pub speech: crate::panes::speech::SpeechPane,
+    /// The Library's AI Create page.
+    pub ai: crate::panes::ai_create::AiCreatePane,
     /// The library's Audio page: the user's own sounds.
     pub sounds: crate::panes::sounds::SoundsPane,
     /// A file from the library lent the monitor and the speakers; see
@@ -3001,6 +3021,7 @@ impl Studio {
         let recents = projects::recents(&host.dirs.config);
         let text_presets = presets::all(&host.dirs);
         let saved_templates = templates::list(&host.dirs.config);
+        let ai = crate::panes::ai_create::AiCreatePane::from_prefs(&prefs.ai);
         let mut studio = Self {
             prefs,
             library: Default::default(),
@@ -3072,6 +3093,7 @@ impl Studio {
             crop_shape: 0,
             media_jump: 0,
             captions_jump: 0,
+            ai_jump: 0,
             audition: None,
             revision: 0,
             flat: None,
@@ -3098,6 +3120,7 @@ impl Studio {
             project_sheet: crate::panes::project::ProjectPane::default(),
             captions: crate::panes::captions::CaptionsPane::default(),
             speech: crate::panes::speech::SpeechPane::with_saved(&host.dirs),
+            ai,
             sounds: crate::panes::sounds::SoundsPane::open(&host.dirs),
             source: None,
             meters: crate::meters::MeterFeed::default(),

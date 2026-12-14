@@ -26,6 +26,7 @@ pub mod capcut;
 pub mod caption_styles;
 pub mod captions;
 pub mod cards;
+pub mod comfy;
 pub mod consolidate;
 pub mod crash;
 pub mod cutout;

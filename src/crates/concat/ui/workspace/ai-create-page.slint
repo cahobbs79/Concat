@@ -1,0 +1,961 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah
+
+// AI Create: the Library page that makes a video, a picture or an
+// upscaled video with the ComfyUI running on this machine. The words
+// and the choices live in Rust, on the AiCreate global, the way the
+// Speech sheet's do; this file only draws them and says what was
+// pressed. A run goes on whether the page is open or not, so the
+// progress and the stop are also drawn over the workspace (app.slint).
+
+import { I18n } from "../i18n.slint";
+import { Theme } from "../theme/theme.slint";
+import { Glyph, Icon } from "../icons.slint";
+import { Button, Field, Progress } from "../primitives/modal.slint";
+import { SegmentedControl } from "../primitives/segmented-control.slint";
+import { Rail, SearchField, Switch } from "../inspector/controls.slint";
+
+/// One LoRA row: the file, how hard it pulls, and whether it is in.
+export struct AiLoraData {
+    name: string,
+    strength: float,
+    on: bool,
+}
+
+/// A picture slot: what is in it, by name, or nothing yet.
+export struct AiSlotData {
+    name: string,
+    filled: bool,
+}
+
+/// The whole page as Rust tells it.
+export struct AiCreateData {
+    /// 0 video, 1 picture, 2 upscale.
+    tab: int,
+    address: string,
+    /// The connection's word: empty until tested, then what answered.
+    connection: string,
+    connected: bool,
+    testing: bool,
+    video-prompt: string,
+    video-model: string,
+    /// First/last frames rather than references.
+    video-frames: bool,
+    video-ratio: int,
+    video-mp: float,
+    /// A row of 3, 5, 8, 10, 12, 15 seconds.
+    video-seconds: int,
+    /// 0 is 2 steps, 1 is 4.
+    video-steps: int,
+    /// The size the video will come out, as "896 × 896".
+    video-size: string,
+    image-prompt: string,
+    image-model: string,
+    image-ratio: int,
+    image-mp: float,
+    image-size: string,
+    /// 0 the bin, 1 inserted at the playhead, 2 a new track there,
+    /// 3 swapped into the clip an upscale was asked from.
+    placement: int,
+    seed-random: bool,
+    seed: string,
+    upscale-source: string,
+    upscale-can-swap: bool,
+    running: bool,
+    /// The AI Create page is up, so the floating progress stays away.
+    page-open: bool,
+    progress: float,
+    stage: string,
+    message: string,
+    message-error: bool,
+}
+
+export global AiCreate {
+    in property <AiCreateData> data;
+    /// The names a picker shows, searched by Rust: Slint cannot filter
+    /// a model, so the query goes out and the matches come back.
+    in property <[string]> matches;
+    in property <[AiLoraData]> video-loras;
+    in property <[AiLoraData]> image-loras;
+    in property <[AiSlotData]> references;
+    in property <AiSlotData> first-frame;
+    in property <AiSlotData> last-frame;
+    /// The bin's pictures and videos, by name, for the slot pickers.
+    in property <[string]> bin-images;
+    in property <[string]> bin-videos;
+
+    callback tab-changed(tab: int);
+    callback shown();
+    callback page-shown(shown: bool);
+    callback address-edited(text: string);
+    callback test-connection();
+    callback refresh-lists();
+    /// kind 0 models, 1 LoRAs.
+    callback search(kind: int, query: string);
+    callback prompt-edited(tab: int, text: string);
+    callback model-picked(tab: int, name: string);
+    callback lora-picked(tab: int, row: int, name: string);
+    callback lora-strength(tab: int, row: int, value: float);
+    callback lora-on(tab: int, row: int, on: bool);
+    callback lora-add(tab: int);
+    callback lora-remove(tab: int, row: int);
+    callback video-frames-changed(frames: bool);
+    callback ratio-changed(tab: int, index: int);
+    callback mp-changed(tab: int, value: float);
+    callback seconds-changed(index: int);
+    callback steps-changed(index: int);
+    callback placement-changed(index: int);
+    callback seed-random-changed(random: bool);
+    callback seed-edited(text: string);
+    /// Slots 0 to 3 are the references, 4 the first frame, 5 the last.
+    callback slot-file(slot: int);
+    callback slot-bin(slot: int, index: int);
+    callback slot-frame(slot: int);
+    callback slot-clear(slot: int);
+    callback upscale-file();
+    callback upscale-bin(index: int);
+    callback create();
+    callback cancel();
+}
+
+/// A model or LoRA name, picked from ComfyUI's own list, searched as it
+/// is typed into. A name the list does not have can still be used as
+/// typed: the list is what ComfyUI said, not the law.
+component NamePicker inherits Rectangle {
+    in property <string> value;
+    /// 0 models, 1 LoRAs.
+    in property <int> kind;
+    callback picked(name: string);
+
+    height: Theme.h;
+    horizontal-stretch: 1;
+    border-radius: Theme.r;
+    background: touch.has-hover ? Theme.field-hover : Theme.field;
+    border-width: 1px;
+    border-color: Theme.line;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 6px;
+        spacing: 6px;
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.value == "" ? I18n.t("ai.pickName") : root.value;
+            color: root.value == "" ? Theme.fg-dim : Theme.fg;
+            font-size: Theme.fs;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                glyph: Glyph.chevron-down;
+                size: 12px;
+                tint: Theme.fg-muted;
+            }
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            AiCreate.search(root.kind, "");
+            list.show();
+        }
+    }
+
+    list := PopupWindow {
+        x: 0;
+        y: root.height + 4px;
+        width: Math.max(root.width, 260px);
+        height: 300px;
+        close-policy: close-on-click-outside;
+
+        Rectangle {
+            background: Theme.raised;
+            border-width: 1px;
+            border-color: Theme.line-strong;
+            border-radius: Theme.r;
+            clip: true;
+
+            VerticalLayout {
+                padding: 6px;
+                spacing: 6px;
+
+                search := SearchField {
+                    placeholder: I18n.t("ai.searchNames");
+                    esc-passes: true;
+                    edited(text) => { AiCreate.search(root.kind, text); }
+                    init => { self.focus(); }
+                }
+
+                if search.text != "": Rectangle {
+                    height: 28px;
+                    border-radius: Theme.r-sm;
+                    background: use-typed.has-hover ? Theme.field-hover : transparent;
+
+                    Text {
+                        x: 8px;
+                        width: parent.width - 16px;
+                        height: parent.height;
+                        text: I18n.t("ai.useTyped") + " “" + search.text + "”";
+                        font-size: Theme.fs;
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    use-typed := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.picked(search.text);
+                            list.close();
+                        }
+                    }
+                }
+
+                if AiCreate.matches.length == 0: Text {
+                    text: I18n.t("ai.noNames");
+                    color: Theme.fg-dim;
+                    font-size: Theme.fs;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                    vertical-stretch: 1;
+                }
+
+                if AiCreate.matches.length > 0: Flickable {
+                    vertical-stretch: 1;
+                    content-height: AiCreate.matches.length * 28px;
+                    interactive: true;
+
+                    VerticalLayout {
+                        width: parent.width;
+                        for name in AiCreate.matches: Rectangle {
+                            height: 28px;
+                            border-radius: Theme.r-sm;
+                            background: row.has-hover ? Theme.field-hover : transparent;
+
+                            Text {
+                                x: 8px;
+                                width: parent.width - 16px;
+                                height: parent.height;
+                                text: name;
+                                font-size: Theme.fs;
+                                color: name == root.value ? Theme.accent : Theme.fg;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            row := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.picked(name);
+                                    list.close();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The prompt: a box that grows with the words, so a long prompt is
+/// read whole and the page scrolls, never the box. The draft is held
+/// here while it is typed into, the way the speech script is, and
+/// re-seeded from Rust whenever it is not.
+component PromptBox inherits Rectangle {
+    in property <string> value;
+    in property <string> placeholder;
+    callback edited(text: string);
+
+    property <string> draft;
+    changed value => {
+        if (!input.has-focus) {
+            root.draft = root.value;
+        }
+    }
+    init => { root.draft = root.value; }
+
+    height: Math.max(76px, input.preferred-height + 16px);
+    border-radius: Theme.r;
+    background: Theme.well;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.line;
+    clip: true;
+
+    input := TextInput {
+        x: 10px;
+        y: 8px;
+        width: parent.width - 20px;
+        height: self.preferred-height;
+        color: Theme.fg;
+        font-size: Theme.fs-prose;
+        wrap: word-wrap;
+        text <=> root.draft;
+        edited => { root.edited(self.text); }
+    }
+
+    if root.draft == "" && !input.has-focus: Text {
+        x: 10px;
+        y: 8px;
+        width: parent.width - 20px;
+        text: root.placeholder;
+        color: Theme.fg-dim;
+        font-size: Theme.fs-prose;
+        wrap: word-wrap;
+    }
+
+    // The first press puts the caret in; after that the words take
+    // their own presses, for placing the caret and selecting.
+    if !input.has-focus: TouchArea {
+        mouse-cursor: text;
+        clicked => { input.focus(); }
+    }
+}
+
+/// A labelled row: the word on the left, the control taking the rest.
+component Row inherits HorizontalLayout {
+    in property <string> label;
+    spacing: 8px;
+    Text {
+        width: 92px;
+        text: root.label;
+        color: Theme.fg-muted;
+        font-size: Theme.fs;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    @children
+}
+
+/// One LoRA row of one generator.
+component LoraRow inherits HorizontalLayout {
+    in property <int> tab;
+    in property <int> index;
+    in property <AiLoraData> lora;
+    spacing: 6px;
+
+    VerticalLayout {
+        alignment: center;
+        Switch {
+            checked: root.lora.on;
+            toggled(on) => { AiCreate.lora-on(root.tab, root.index, on); }
+        }
+    }
+    NamePicker {
+        value: root.lora.name;
+        kind: 1;
+        picked(name) => { AiCreate.lora-picked(root.tab, root.index, name); }
+    }
+    Rail {
+        width: 90px;
+        value: root.lora.strength;
+        minimum: 0;
+        maximum: 3;
+        step: 0.05;
+        default-value: 1;
+        changed(value) => { AiCreate.lora-strength(root.tab, root.index, value); }
+    }
+    Text {
+        width: 34px;
+        // Two decimals, as the strength is written into the workflow.
+        text: Math.round(root.lora.strength * 100) / 100;
+        color: Theme.fg-muted;
+        font-size: Theme.fs;
+        vertical-alignment: center;
+    }
+    Button {
+        label: I18n.t("ai.remove");
+        glyph: Glyph.trash;
+        square: true;
+        clicked => { AiCreate.lora-remove(root.tab, root.index); }
+    }
+}
+
+/// The LoRA rows of one generator, and the way to add another.
+component LoraRows inherits VerticalLayout {
+    in property <int> tab;
+    in property <[AiLoraData]> loras;
+    spacing: 6px;
+
+    for lora[row] in root.loras: LoraRow {
+        tab: root.tab;
+        index: row;
+        lora: lora;
+    }
+    if root.loras.length < 4: HorizontalLayout {
+        Button {
+            label: I18n.t("ai.addLora");
+            glyph: Glyph.plus;
+            clicked => { AiCreate.lora-add(root.tab); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+}
+
+/// A picture slot: what is in it, and the ways to fill it - from the
+/// bin, from a file, or the frame the playhead is parked on.
+component SlotRow inherits HorizontalLayout {
+    in property <int> slot;
+    in property <string> label;
+    in property <AiSlotData> data;
+    spacing: 6px;
+
+    Text {
+        width: 92px;
+        text: root.label;
+        color: Theme.fg-muted;
+        font-size: Theme.fs;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    Rectangle {
+        horizontal-stretch: 1;
+        height: Theme.h;
+        border-radius: Theme.r;
+        background: Theme.field;
+        border-width: 1px;
+        border-color: Theme.line;
+        Text {
+            x: 8px;
+            width: parent.width - 16px;
+            height: parent.height;
+            text: root.data.filled ? root.data.name : I18n.t("ai.slotEmpty");
+            color: root.data.filled ? Theme.fg : Theme.fg-dim;
+            font-size: Theme.fs;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    Button {
+        label: I18n.t("ai.fromBin");
+        clicked => { bin-list.show(); }
+    }
+    Button {
+        label: I18n.t("ai.fromFile");
+        clicked => { AiCreate.slot-file(root.slot); }
+    }
+    Button {
+        label: I18n.t("ai.fromFrame");
+        clicked => { AiCreate.slot-frame(root.slot); }
+    }
+    if root.data.filled: Button {
+        label: I18n.t("ai.clear");
+        glyph: Glyph.close;
+        square: true;
+        clicked => { AiCreate.slot-clear(root.slot); }
+    }
+
+    bin-list := PopupWindow {
+        x: 0;
+        y: root.height + 4px;
+        width: 280px;
+        height: 260px;
+        close-policy: close-on-click-outside;
+
+        Rectangle {
+            background: Theme.raised;
+            border-width: 1px;
+            border-color: Theme.line-strong;
+            border-radius: Theme.r;
+            clip: true;
+
+            VerticalLayout {
+                padding: 6px;
+                spacing: 6px;
+                if AiCreate.bin-images.length == 0: Text {
+                    text: I18n.t("ai.noBinImages");
+                    color: Theme.fg-dim;
+                    font-size: Theme.fs;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                    vertical-stretch: 1;
+                }
+                if AiCreate.bin-images.length > 0: Flickable {
+                    vertical-stretch: 1;
+                    content-height: AiCreate.bin-images.length * 28px;
+                    interactive: true;
+                    VerticalLayout {
+                        width: parent.width;
+                        for name[index] in AiCreate.bin-images: Rectangle {
+                            height: 28px;
+                            border-radius: Theme.r-sm;
+                            background: row.has-hover ? Theme.field-hover : transparent;
+                            Text {
+                                x: 8px;
+                                width: parent.width - 16px;
+                                height: parent.height;
+                                text: name;
+                                font-size: Theme.fs;
+                                color: Theme.fg;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            row := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    AiCreate.slot-bin(root.slot, index);
+                                    bin-list.close();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The page itself.
+export component AiCreatePage inherits VerticalLayout {
+    padding: Theme.pad;
+    spacing: 10px;
+    alignment: start;
+
+    init => { AiCreate.shown(); }
+
+    SegmentedControl {
+        tabs: true;
+        options: [I18n.t("ai.video"), I18n.t("ai.image"), I18n.t("ai.upscale")];
+        current: AiCreate.data.tab;
+        changed(index) => { AiCreate.tab-changed(index); }
+    }
+
+    // Where ComfyUI is, and whether it answers.
+    Row {
+        label: I18n.t("ai.comfy");
+        Field {
+            horizontal-stretch: 1;
+            value: AiCreate.data.address;
+            placeholder: "http://127.0.0.1:8188";
+            technical: true;
+            edited(text) => { AiCreate.address-edited(text); }
+        }
+        Button {
+            label: AiCreate.data.testing
+                ? I18n.t("ai.testing") : I18n.t("ai.test");
+            enabled: !AiCreate.data.testing;
+            clicked => { AiCreate.test-connection(); }
+        }
+        Button {
+            label: I18n.t("ai.refreshLists");
+            glyph: Glyph.reset;
+            square: true;
+            clicked => { AiCreate.refresh-lists(); }
+        }
+    }
+    if AiCreate.data.connection != "": Text {
+        text: AiCreate.data.connection;
+        color: AiCreate.data.connected ? Theme.fg-muted : Theme.danger;
+        font-size: Theme.fs;
+        wrap: word-wrap;
+    }
+
+    if AiCreate.data.tab == 0: VerticalLayout {
+        spacing: 10px;
+
+        PromptBox {
+            value: AiCreate.data.video-prompt;
+            placeholder: I18n.t("ai.videoPrompt");
+            edited(text) => { AiCreate.prompt-edited(0, text); }
+        }
+
+        Row {
+            label: I18n.t("ai.pictures");
+            SegmentedControl {
+                options: [I18n.t("ai.references"), I18n.t("ai.firstLast")];
+                current: AiCreate.data.video-frames ? 1 : 0;
+                changed(index) => { AiCreate.video-frames-changed(index == 1); }
+            }
+        }
+
+        if !AiCreate.data.video-frames: VerticalLayout {
+            spacing: 6px;
+            for slot[index] in AiCreate.references: SlotRow {
+                slot: index;
+                label: I18n.t("ai.reference") + " " + (index + 1);
+                data: slot;
+            }
+        }
+        if AiCreate.data.video-frames: VerticalLayout {
+            spacing: 6px;
+            SlotRow {
+                slot: 4;
+                label: I18n.t("ai.firstFrame");
+                data: AiCreate.first-frame;
+            }
+            SlotRow {
+                slot: 5;
+                label: I18n.t("ai.lastFrame");
+                data: AiCreate.last-frame;
+            }
+            HorizontalLayout {
+                Button {
+                    label: I18n.t("ai.frameAsFirst");
+                    glyph: Glyph.frame;
+                    clicked => { AiCreate.slot-frame(4); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+
+        Row {
+            label: I18n.t("ai.model");
+            NamePicker {
+                value: AiCreate.data.video-model;
+                kind: 0;
+                picked(name) => { AiCreate.model-picked(0, name); }
+            }
+        }
+        Row {
+            label: I18n.t("ai.loras");
+            LoraRows {
+                horizontal-stretch: 1;
+                tab: 0;
+                loras: AiCreate.video-loras;
+            }
+        }
+        Row {
+            label: I18n.t("ai.shape");
+            SegmentedControl {
+                options: ["1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9", "21:9"];
+                current: AiCreate.data.video-ratio;
+                changed(index) => { AiCreate.ratio-changed(0, index); }
+            }
+        }
+        Row {
+            label: I18n.t("ai.size");
+            Rail {
+                horizontal-stretch: 1;
+                value: AiCreate.data.video-mp;
+                minimum: 0.5;
+                maximum: 1.0;
+                step: 0.05;
+                default-value: 0.8;
+                changed(value) => { AiCreate.mp-changed(0, value); }
+            }
+            Text {
+                width: 150px;
+                text: (Math.round(AiCreate.data.video-mp * 100) / 100)
+                    + " MP · " + AiCreate.data.video-size;
+                color: Theme.fg-muted;
+                font-size: Theme.fs;
+                vertical-alignment: center;
+            }
+        }
+        Row {
+            label: I18n.t("ai.length");
+            SegmentedControl {
+                options: ["3s", "5s", "8s", "10s", "12s", "15s"];
+                current: AiCreate.data.video-seconds;
+                changed(index) => { AiCreate.seconds-changed(index); }
+            }
+        }
+        Row {
+            label: I18n.t("ai.steps");
+            SegmentedControl {
+                options: ["2", "4"];
+                current: AiCreate.data.video-steps;
+                changed(index) => { AiCreate.steps-changed(index); }
+            }
+        }
+    }
+
+    if AiCreate.data.tab == 1: VerticalLayout {
+        spacing: 10px;
+
+        PromptBox {
+            value: AiCreate.data.image-prompt;
+            placeholder: I18n.t("ai.imagePrompt");
+            edited(text) => { AiCreate.prompt-edited(1, text); }
+        }
+        Row {
+            label: I18n.t("ai.model");
+            NamePicker {
+                value: AiCreate.data.image-model;
+                kind: 0;
+                picked(name) => { AiCreate.model-picked(1, name); }
+            }
+        }
+        Row {
+            label: I18n.t("ai.loras");
+            LoraRows {
+                horizontal-stretch: 1;
+                tab: 1;
+                loras: AiCreate.image-loras;
+            }
+        }
+        Row {
+            label: I18n.t("ai.shape");
+            SegmentedControl {
+                options: ["1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9", "21:9"];
+                current: AiCreate.data.image-ratio;
+                changed(index) => { AiCreate.ratio-changed(1, index); }
+            }
+        }
+        Row {
+            label: I18n.t("ai.size");
+            Rail {
+                horizontal-stretch: 1;
+                value: AiCreate.data.image-mp;
+                minimum: 0.5;
+                maximum: 1.5;
+                step: 0.05;
+                default-value: 1.0;
+                changed(value) => { AiCreate.mp-changed(1, value); }
+            }
+            Text {
+                width: 150px;
+                text: (Math.round(AiCreate.data.image-mp * 100) / 100)
+                    + " MP · " + AiCreate.data.image-size;
+                color: Theme.fg-muted;
+                font-size: Theme.fs;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    if AiCreate.data.tab == 2: VerticalLayout {
+        spacing: 10px;
+
+        Row {
+            label: I18n.t("ai.source");
+            Rectangle {
+                horizontal-stretch: 1;
+                height: Theme.h;
+                border-radius: Theme.r;
+                background: Theme.field;
+                border-width: 1px;
+                border-color: Theme.line;
+                Text {
+                    x: 8px;
+                    width: parent.width - 16px;
+                    height: parent.height;
+                    text: AiCreate.data.upscale-source == ""
+                        ? I18n.t("ai.slotEmpty") : AiCreate.data.upscale-source;
+                    color: AiCreate.data.upscale-source == ""
+                        ? Theme.fg-dim : Theme.fg;
+                    font-size: Theme.fs;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            Button {
+                label: I18n.t("ai.fromBin");
+                clicked => { source-list.show(); }
+            }
+            Button {
+                label: I18n.t("ai.fromFile");
+                clicked => { AiCreate.upscale-file(); }
+            }
+        }
+        Text {
+            text: I18n.t("ai.upscaleNote");
+            color: Theme.fg-muted;
+            font-size: Theme.fs;
+            wrap: word-wrap;
+        }
+
+        source-list := PopupWindow {
+            x: 0;
+            y: 40px;
+            width: 300px;
+            height: 260px;
+            close-policy: close-on-click-outside;
+
+            Rectangle {
+                background: Theme.raised;
+                border-width: 1px;
+                border-color: Theme.line-strong;
+                border-radius: Theme.r;
+                clip: true;
+
+                VerticalLayout {
+                    padding: 6px;
+                    spacing: 6px;
+                    if AiCreate.bin-videos.length == 0: Text {
+                        text: I18n.t("ai.noBinVideos");
+                        color: Theme.fg-dim;
+                        font-size: Theme.fs;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                        vertical-stretch: 1;
+                    }
+                    if AiCreate.bin-videos.length > 0: Flickable {
+                        vertical-stretch: 1;
+                        content-height: AiCreate.bin-videos.length * 28px;
+                        interactive: true;
+                        VerticalLayout {
+                            width: parent.width;
+                            for name[index] in AiCreate.bin-videos: Rectangle {
+                                height: 28px;
+                                border-radius: Theme.r-sm;
+                                background: row.has-hover ? Theme.field-hover : transparent;
+                                Text {
+                                    x: 8px;
+                                    width: parent.width - 16px;
+                                    height: parent.height;
+                                    text: name;
+                                    font-size: Theme.fs;
+                                    color: Theme.fg;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                row := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        AiCreate.upscale-bin(index);
+                                        source-list.close();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if AiCreate.data.tab != 2: Row {
+        label: I18n.t("ai.seed");
+        HorizontalLayout {
+            spacing: 8px;
+            VerticalLayout {
+                alignment: center;
+                Switch {
+                    checked: AiCreate.data.seed-random;
+                    toggled(on) => { AiCreate.seed-random-changed(on); }
+                }
+            }
+            Text {
+                text: I18n.t("ai.seedRandom");
+                color: Theme.fg-muted;
+                font-size: Theme.fs;
+                vertical-alignment: center;
+            }
+            if !AiCreate.data.seed-random: Field {
+                width: 180px;
+                value: AiCreate.data.seed;
+                placeholder: "0";
+                technical: true;
+                edited(text) => { AiCreate.seed-edited(text); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+    }
+
+    Row {
+        label: I18n.t("ai.whenDone");
+        SegmentedControl {
+            options: AiCreate.data.tab == 2 && AiCreate.data.upscale-can-swap
+                ? [I18n.t("ai.toBin"), I18n.t("ai.insert"), I18n.t("ai.newTrack"), I18n.t("ai.replaceClip")]
+                : [I18n.t("ai.toBin"), I18n.t("ai.insert"), I18n.t("ai.newTrack")];
+            current: AiCreate.data.placement;
+            changed(index) => { AiCreate.placement-changed(index); }
+        }
+    }
+
+    if AiCreate.data.running: VerticalLayout {
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                horizontal-stretch: 1;
+                text: AiCreate.data.stage;
+                color: Theme.fg;
+                font-size: Theme.fs;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                text: Math.round(AiCreate.data.progress * 100) + "%";
+                color: Theme.fg-muted;
+                font-size: Theme.fs;
+                vertical-alignment: center;
+            }
+        }
+        Progress {
+            value: AiCreate.data.progress;
+            live: true;
+        }
+    }
+
+    if AiCreate.data.message != "": Text {
+        text: AiCreate.data.message;
+        color: AiCreate.data.message-error ? Theme.danger : Theme.fg-muted;
+        font-size: Theme.fs;
+        wrap: word-wrap;
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        Button {
+            label: AiCreate.data.running
+                ? I18n.t("ai.working")
+                : AiCreate.data.tab == 2 ? I18n.t("ai.upscaleIt")
+                : I18n.t("ai.create");
+            glyph: Glyph.wand;
+            primary: true;
+            large: true;
+            block: true;
+            enabled: !AiCreate.data.running;
+            clicked => { AiCreate.create(); }
+        }
+        if AiCreate.data.running: Button {
+            label: I18n.t("ai.cancel");
+            large: true;
+            clicked => { AiCreate.cancel(); }
+        }
+    }
+}
+
+/// The run, over the workspace, while the page is shut: where it has
+/// got to and the way to stop it. Closing the page never stops a run;
+/// this button does.
+export component AiProgressPill inherits Rectangle {
+    width: 320px;
+    height: 64px;
+    border-radius: Theme.r;
+    background: Theme.raised;
+    border-width: 1px;
+    border-color: Theme.line-strong;
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 6px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            Icon {
+                glyph: Glyph.sparkle;
+                size: 14px;
+                tint: Theme.accent;
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: AiCreate.data.stage;
+                color: Theme.fg;
+                font-size: Theme.fs;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                text: Math.round(AiCreate.data.progress * 100) + "%";
+                color: Theme.fg-muted;
+                font-size: Theme.fs;
+                vertical-alignment: center;
+            }
+            Button {
+                label: I18n.t("ai.cancel");
+                clicked => { AiCreate.cancel(); }
+            }
+        }
+        Progress {
+            value: AiCreate.data.progress;
+            live: true;
+        }
+    }
+}

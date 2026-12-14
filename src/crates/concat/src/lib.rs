@@ -91,6 +91,7 @@ use dock::{Dock, SEAT_MIN_GRAB, SEAT_MIN_H, SEAT_MIN_W};
 use host::{Host, Shell};
 use panes::Msg;
 use panes::account::AccountMsg;
+use panes::ai_create::AiMsg;
 use panes::captions::CaptionsMsg;
 use panes::export::ExportMsg;
 use panes::media_bin::MediaMsg;
@@ -693,6 +694,18 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         editor.set_font_families(ModelRc::from(models.font_families.clone()));
         app.global::<FontSearch>()
             .set_matches(ModelRc::from(models.font_matches.clone()));
+        app.global::<AiCreate>()
+            .set_matches(ModelRc::from(models.ai_matches.clone()));
+        app.global::<AiCreate>()
+            .set_video_loras(ModelRc::from(models.ai_video_loras.clone()));
+        app.global::<AiCreate>()
+            .set_image_loras(ModelRc::from(models.ai_image_loras.clone()));
+        app.global::<AiCreate>()
+            .set_references(ModelRc::from(models.ai_references.clone()));
+        app.global::<AiCreate>()
+            .set_bin_images(ModelRc::from(models.ai_bin_images.clone()));
+        app.global::<AiCreate>()
+            .set_bin_videos(ModelRc::from(models.ai_bin_videos.clone()));
         let styles = app.global::<crate::ui::CaptionStyles>();
         styles.set_cards(ModelRc::from(models.caption_cards.clone()));
         app.global::<crate::ui::CaptionList>()
@@ -2765,6 +2778,125 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
     app.global::<Speech>().on_cancel(on_window!(|state| {
         state.handle(Msg::Speech(SpeechMsg::Cancel));
     }));
+
+    // ── AI Create ──
+    {
+        let page = app.global::<AiCreate>();
+        page.on_tab_changed(on_window!(|state, tab: i32| {
+            state.handle(Msg::AiCreate(AiMsg::TabChanged(tab)));
+        }));
+        page.on_shown(on_window!(|state| {
+            state.handle(Msg::AiCreate(AiMsg::Shown));
+        }));
+        page.on_page_shown(on_window!(|state, shown: bool| {
+            state.handle(Msg::AiCreate(AiMsg::PageShown(shown)));
+        }));
+        page.on_address_edited(on_window!(|state, text: SharedString| {
+            state.handle(Msg::AiCreate(AiMsg::AddressEdited(text.to_string())));
+        }));
+        page.on_test_connection(on_window!(|state| {
+            state.handle(Msg::AiCreate(AiMsg::TestConnection));
+        }));
+        page.on_refresh_lists(on_window!(|state| {
+            state.handle(Msg::AiCreate(AiMsg::RefreshLists));
+        }));
+        page.on_search(on_window!(|state, kind: i32, query: SharedString| {
+            state.handle(Msg::AiCreate(AiMsg::Search(kind, query.to_string())));
+        }));
+        page.on_prompt_edited(on_window!(|state, tab: i32, text: SharedString| {
+            state.handle(Msg::AiCreate(AiMsg::PromptEdited(tab, text.to_string())));
+        }));
+        page.on_model_picked(on_window!(|state, tab: i32, name: SharedString| {
+            state.handle(Msg::AiCreate(AiMsg::ModelPicked(tab, name.to_string())));
+        }));
+        page.on_lora_picked(on_window!(
+            |state, tab: i32, row: i32, name: SharedString| {
+                state.handle(Msg::AiCreate(AiMsg::LoraPicked(tab, row, name.to_string())));
+            }
+        ));
+        page.on_lora_strength(on_window!(|state, tab: i32, row: i32, value: f32| {
+            state.handle(Msg::AiCreate(AiMsg::LoraStrength(tab, row, value)));
+        }));
+        page.on_lora_on(on_window!(|state, tab: i32, row: i32, on: bool| {
+            state.handle(Msg::AiCreate(AiMsg::LoraOn(tab, row, on)));
+        }));
+        page.on_lora_add(on_window!(|state, tab: i32| {
+            state.handle(Msg::AiCreate(AiMsg::LoraAdd(tab)));
+        }));
+        page.on_lora_remove(on_window!(|state, tab: i32, row: i32| {
+            state.handle(Msg::AiCreate(AiMsg::LoraRemove(tab, row)));
+        }));
+        page.on_video_frames_changed(on_window!(|state, frames: bool| {
+            state.handle(Msg::AiCreate(AiMsg::VideoFramesChanged(frames)));
+        }));
+        page.on_ratio_changed(on_window!(|state, tab: i32, index: i32| {
+            state.handle(Msg::AiCreate(AiMsg::RatioChanged(tab, index)));
+        }));
+        page.on_mp_changed(on_window!(|state, tab: i32, value: f32| {
+            state.handle(Msg::AiCreate(AiMsg::MpChanged(tab, value)));
+        }));
+        page.on_seconds_changed(on_window!(|state, index: i32| {
+            state.handle(Msg::AiCreate(AiMsg::SecondsChanged(index)));
+        }));
+        page.on_steps_changed(on_window!(|state, index: i32| {
+            state.handle(Msg::AiCreate(AiMsg::StepsChanged(index)));
+        }));
+        page.on_placement_changed(on_window!(|state, index: i32| {
+            state.handle(Msg::AiCreate(AiMsg::PlacementChanged(index)));
+        }));
+        page.on_seed_random_changed(on_window!(|state, random: bool| {
+            state.handle(Msg::AiCreate(AiMsg::SeedRandomChanged(random)));
+        }));
+        page.on_seed_edited(on_window!(|state, text: SharedString| {
+            state.handle(Msg::AiCreate(AiMsg::SeedEdited(text.to_string())));
+        }));
+        page.on_slot_file(|slot: i32| {
+            host::pick_files_then(
+                i18n::t("ai.pickPicture"),
+                Some((
+                    i18n::t("ai.picture"),
+                    &["png", "jpg", "jpeg", "webp", "gif", "bmp"][..],
+                )),
+                move |studio, _, _, paths| {
+                    if let Some(path) = paths.into_iter().next() {
+                        studio.handle(Msg::AiCreate(AiMsg::SlotFilePicked(slot, path)));
+                    }
+                },
+            );
+        });
+        page.on_slot_bin(on_window!(|state, slot: i32, index: i32| {
+            state.handle(Msg::AiCreate(AiMsg::SlotBin(slot, index)));
+        }));
+        page.on_slot_frame(on_window!(|state, slot: i32| {
+            state.handle(Msg::AiCreate(AiMsg::SlotFrame(slot)));
+        }));
+        page.on_slot_clear(on_window!(|state, slot: i32| {
+            state.handle(Msg::AiCreate(AiMsg::SlotClear(slot)));
+        }));
+        page.on_upscale_file(|| {
+            host::pick_files_then(
+                i18n::t("ai.pickVideo"),
+                Some((
+                    i18n::t("common.video"),
+                    &["mp4", "mov", "mkv", "webm", "m4v", "avi"][..],
+                )),
+                |studio, _, _, paths| {
+                    if let Some(path) = paths.into_iter().next() {
+                        studio.handle(Msg::AiCreate(AiMsg::UpscaleFilePicked(path)));
+                    }
+                },
+            );
+        });
+        page.on_upscale_bin(on_window!(|state, index: i32| {
+            state.handle(Msg::AiCreate(AiMsg::UpscaleBin(index)));
+        }));
+        page.on_create(on_window!(|state| {
+            state.handle(Msg::AiCreate(AiMsg::Create));
+        }));
+        page.on_cancel(on_window!(|state| {
+            state.handle(Msg::AiCreate(AiMsg::Cancel));
+        }));
+    }
 
     // ── the title-bar menus ──
     app.on_menu_opened(on_window!(|state, index: i32| {

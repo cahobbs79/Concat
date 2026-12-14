@@ -14,6 +14,7 @@ import { Select } from "../primitives/select.slint";
 import { PaneScroll } from "../workspace/pane.slint";
 import { HairlineSplitter } from "../workspace/splitter.slint";
 import { Editor } from "../editor.slint";
+import { AiCreate } from "../workspace/ai-create-page.slint";
 
 // Settings: a fixed-height sheet with a column of pages down the side. The
 // model rows keep two things apart — a downloaded model is a *choice* and so
@@ -1120,6 +1121,39 @@ export component SettingsDialog inherits Sheet {
                     on: root.data.gpu;
                     open: false;
                     switched(on) => { root.gpu-changed(on); }
+                }
+
+                // Where AI Create finds ComfyUI. The same address the
+                // AI Create page shows, read off its global so the two
+                // cannot disagree.
+                DialogSection {
+                    ruled: false;
+                    title: I18n.t("ai.comfyAddress");
+                    hint: I18n.t("ai.comfyAddressHint");
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Field {
+                            horizontal-stretch: 1;
+                            value: AiCreate.data.address;
+                            placeholder: "http://127.0.0.1:8188";
+                            technical: true;
+                            edited(text) => { AiCreate.address-edited(text); }
+                        }
+                        Button {
+                            label: AiCreate.data.testing
+                                ? I18n.t("ai.testing") : I18n.t("ai.test");
+                            enabled: !AiCreate.data.testing;
+                            clicked => { AiCreate.test-connection(); }
+                        }
+                    }
+                    if AiCreate.data.connection != "": Text {
+                        text: AiCreate.data.connection;
+                        color: AiCreate.data.connected
+                            ? Theme.fg-muted : Theme.danger;
+                        font-size: Theme.fs;
+                        wrap: word-wrap;
+                    }
                 }
 
             }

@@ -1898,10 +1898,17 @@ impl Studio {
                 .filter(|item| item.origin == Some(model::MediaOrigin::Processed))
                 .count() as i32,
         );
+        editor.set_media_count_ai(
+            items
+                .iter()
+                .filter(|item| item.origin == Some(model::MediaOrigin::Ai))
+                .count() as i32,
+        );
         editor.set_media_selected_count(self.media.selected.len() as i32);
         editor.set_media_filter(self.media.filter);
         editor.set_media_jump_token(self.media_jump);
         editor.set_captions_jump_token(self.captions_jump);
+        editor.set_ai_jump_token(self.ai_jump);
         editor.set_importing(false);
 
         let (width, height) = self.output_size();
@@ -2075,6 +2082,52 @@ impl Studio {
         );
         app.global::<crate::ui::Speech>()
             .set_data(self.speech.data(self));
+        // The AI Create page, and the lists it picks from.
+        {
+            use crate::panes::ai_create::AiCreatePane;
+            let page = app.global::<crate::ui::AiCreate>();
+            page.set_data(self.ai.data());
+            page.set_first_frame(AiCreatePane::slot_data(&self.ai.first_frame));
+            page.set_last_frame(AiCreatePane::slot_data(&self.ai.last_frame));
+            sync(
+                &models.ai_matches,
+                self.ai
+                    .matches
+                    .iter()
+                    .map(|name| SharedString::from(name.as_str()))
+                    .collect(),
+            );
+            sync(
+                &models.ai_video_loras,
+                AiCreatePane::lora_rows(&self.ai.video_loras),
+            );
+            sync(
+                &models.ai_image_loras,
+                AiCreatePane::lora_rows(&self.ai.image_loras),
+            );
+            sync(
+                &models.ai_references,
+                self.ai
+                    .references
+                    .iter()
+                    .map(AiCreatePane::slot_data)
+                    .collect(),
+            );
+            sync(
+                &models.ai_bin_images,
+                AiCreatePane::bin_images(self)
+                    .into_iter()
+                    .map(|(name, _)| SharedString::from(name.as_str()))
+                    .collect(),
+            );
+            sync(
+                &models.ai_bin_videos,
+                AiCreatePane::bin_videos(self)
+                    .into_iter()
+                    .map(|(name, _)| SharedString::from(name.as_str()))
+                    .collect(),
+            );
+        }
         app.set_new_voice(self.speech.new_voice_data());
         // The Audio page.
         sync(&models.sounds_mine, self.sounds.mine());
@@ -2279,6 +2332,43 @@ impl Studio {
             ),
             rule(),
         ];
+        // AI Create: a video from the frame the playhead is parked on,
+        // the frame as a reference or the last frame, and an upscale of
+        // the whole file. The frame is the monitor's composite, so it
+        // wants the playhead inside this clip, as Freeze does.
+        if matches!(kind, Kind::Video | Kind::Image) {
+            rows.push(action(
+                "ai-frame-first",
+                t("ai.fromThisFrame"),
+                Glyph::Wand,
+                "",
+                straddled,
+            ));
+            rows.push(action(
+                "ai-frame-reference",
+                t("ai.frameAsReference"),
+                Glyph::Wand,
+                "",
+                straddled,
+            ));
+            rows.push(action(
+                "ai-frame-last",
+                t("ai.frameAsLast"),
+                Glyph::Wand,
+                "",
+                straddled,
+            ));
+            if kind == Kind::Video {
+                rows.push(action(
+                    "ai-upscale",
+                    t("ai.upscaleVideo"),
+                    Glyph::Sparkle,
+                    "",
+                    true,
+                ));
+            }
+            rows.push(rule());
+        }
         // The picture sized to the frame, whole or covering it: beside the
         // inspector's two buttons, where a vertical cut is assembled clip
         // by clip.
@@ -2470,6 +2560,26 @@ impl Studio {
             ));
             rows.push(rule());
         }
+        // AI Create, from the file itself.
+        if item.kind == model::MediaKind::Image {
+            rows.push(action("ai-ref", t("ai.useAsReference"), Glyph::Wand, false));
+            rows.push(action("ai-first", t("ai.useAsFirst"), Glyph::Wand, false));
+            rows.push(action("ai-last", t("ai.useAsLast"), Glyph::Wand, false));
+            rows.push(rule());
+        }
+        if item.kind == model::MediaKind::Video {
+            rows.push(action(
+                "ai-upscale",
+                t("ai.upscaleVideo"),
+                Glyph::Sparkle,
+                false,
+            ));
+            rows.push(rule());
+        }
+        if item.origin == Some(model::MediaOrigin::Ai) {
+            rows.push(action("ai-reuse", t("ai.reusePrompt"), Glyph::Reset, false));
+            rows.push(rule());
+        }
         rows.push(action("remove", t("common.remove"), Glyph::Trash, true));
         rows
     }
@@ -2501,6 +2611,11 @@ impl Studio {
             "range-full" => {
                 self.apply(range(Some(model::ColorRange::Full)));
             }
+            "ai-ref" => self.ai_use_media(0, id),
+            "ai-first" => self.ai_use_media(4, id),
+            "ai-last" => self.ai_use_media(5, id),
+            "ai-upscale" => self.ai_upscale_media(id),
+            "ai-reuse" => self.ai_reuse_prompt(id),
             _ => {}
         }
     }

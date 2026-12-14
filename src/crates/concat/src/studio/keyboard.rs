@@ -218,6 +218,10 @@ impl Studio {
                 self.transition_selected = None;
                 self.inspector_jump = (self.inspector_jump.0 + 1, "Video", "Enhance");
             }
+            "ai-frame-first" => self.ai_frame_from_clip(4),
+            "ai-frame-reference" => self.ai_frame_from_clip(0),
+            "ai-frame-last" => self.ai_frame_from_clip(5),
+            "ai-upscale" => self.ai_upscale_clip(id),
             "export-audio" => self.export_clip_audio(id),
             // One of the two ways, or back to the recording when that way
             // is the one already on; on the selection when the clip is in

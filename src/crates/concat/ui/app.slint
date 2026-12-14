@@ -53,6 +53,7 @@ import { ConfirmData, ConfirmDialog } from "dialogs/confirm.slint";
 import { AccountDialog, AccountPhase, AccountSheetData } from "dialogs/account.slint";
 import { CaptionsDialog, CaptionsSheetData } from "dialogs/captions.slint";
 import { Speech, SpeechDialog, SpeechSheetData } from "dialogs/speech.slint";
+import { AiCreate, AiCreateData, AiLoraData, AiProgressPill, AiSlotData } from "workspace/ai-create-page.slint";
 import { NewVoiceData, NewVoiceDialog } from "dialogs/new-voice.slint";
 import { AvatarData } from "primitives/avatar.slint";
 import { VoiceoverData, VoiceoverPanel } from "dialogs/voiceover.slint";
@@ -188,6 +189,10 @@ export {
     CaptionsSheetData,
     SpeechSheetData,
     Speech,
+    AiCreate,
+    AiCreateData,
+    AiLoraData,
+    AiSlotData,
     VoiceoverData,
     SoundCardData,
     Sounds,
@@ -1171,6 +1176,13 @@ export component App inherits Window {
     // for. Only its card takes events, so covering the window costs the
     // window nothing; and it is under the tooltip layer so the card's own
     // close button can be named over it.
+    // An AI run goes on with its page shut; this says where it has
+    // got to and carries the stop, over the workspace's corner.
+    if AiCreate.data.running && !AiCreate.data.page-open: AiProgressPill {
+        x: root.width - self.width - 16px - root.safe-area-insets.right;
+        y: root.height - self.height - 16px - root.safe-area-insets.bottom;
+    }
+
     ToastLayer {
         x: 0;
         y: 0;

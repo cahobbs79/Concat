@@ -181,6 +181,8 @@ pub enum MediaOrigin {
     Speech,
     /// An item's sound rendered as it played.
     Processed,
+    /// Made by the AI Create page, with ComfyUI.
+    Ai,
     /// An origin this build does not know.
     Unknown(Raw),
 }

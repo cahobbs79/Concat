@@ -446,6 +446,7 @@ impl Studio {
         self.art_failed.clear();
         self.art_stamp = None;
         self.proxied.clear();
+        self.ai.release_project();
         self.captions.running = false;
         self.captions.pace = Default::default();
         self.speech.running = false;
@@ -593,6 +594,11 @@ impl Studio {
                 let mut pane = std::mem::take(&mut self.lanes);
                 pane.update(msg, self);
                 self.lanes = pane;
+            }
+            crate::panes::Msg::AiCreate(msg) => {
+                let mut pane = std::mem::take(&mut self.ai);
+                pane.update(msg, self);
+                self.ai = pane;
             }
         }
     }

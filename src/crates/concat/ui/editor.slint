@@ -80,6 +80,7 @@ export global Editor {
     in-out property <int> media-count-images;
     in-out property <int> media-count-speech;
     in-out property <int> media-count-processed;
+    in-out property <int> media-count-ai;
     in-out property <int> media-selected-count;
     in-out property <bool> importing;
     /// What the bin is narrowed to. Rust's, so the editor can point the
@@ -89,6 +90,8 @@ export global Editor {
     /// Bumped when the library should turn to its Media page: a file the
     /// editor made and put in the bin, selected, is there to be seen.
     in-out property <int> media-jump-token;
+    /// Bumped when the library should turn to its AI Create page.
+    in-out property <int> ai-jump-token;
 
     callback import-media();
     callback media-filter-changed(filter: MediaFilter);

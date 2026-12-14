@@ -15,6 +15,7 @@
 //! export sheet is the first, and the shape the rest follow.
 
 pub mod account;
+pub mod ai_create;
 pub mod captions;
 pub mod export;
 pub mod media_bin;
@@ -59,6 +60,8 @@ pub enum Msg {
     Sounds(sounds::SoundsMsg),
     /// To the account: who is signed in to the Hub.
     Account(account::AccountMsg),
+    /// To the AI Create page.
+    AiCreate(ai_create::AiMsg),
 }
 
 /// What a message says in the log: the activity trail of what the person
@@ -93,6 +96,7 @@ pub fn activity(msg: &Msg) -> Option<Activity> {
         | Msg::Export(ExportMsg::Progress { .. })
         | Msg::Captions(CaptionsMsg::Progress(_))
         | Msg::Speech(SpeechMsg::Progress(_))
+        | Msg::AiCreate(ai_create::AiMsg::Progress(_))
         | Msg::Settings(SettingsMsg::ModelProgress { .. } | SettingsMsg::InstallProgress { .. }) => {
             return None;
         }
@@ -130,6 +134,23 @@ pub fn activity(msg: &Msg) -> Option<Activity> {
         }
         Msg::Speech(SpeechMsg::Begin) => {
             return Some(Activity::once(Info, "voice: started".to_owned()));
+        }
+        Msg::AiCreate(ai_create::AiMsg::Create) => {
+            return Some(Activity::once(Info, "ai: started".to_owned()));
+        }
+        Msg::AiCreate(ai_create::AiMsg::Finished(result)) => {
+            return Some(match result.as_ref() {
+                Ok(files) => Activity::once(
+                    Info,
+                    format!("ai: finished · {} file(s)", files.len()),
+                ),
+                Err(concat_core::Halt::Cancelled) => {
+                    Activity::once(Info, "ai: stopped".to_owned())
+                }
+                Err(concat_core::Halt::Failed(error)) => {
+                    Activity::once(Error, format!("ai: failed: {}", cap(error, 200)))
+                }
+            });
         }
         Msg::Speech(SpeechMsg::Finished(result)) => {
             return Some(match result.as_ref() {

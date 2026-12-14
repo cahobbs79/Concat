@@ -55,7 +55,7 @@ const RETIRED: [&str; 1] = ["softwareGpu"];
 /// voiceover panel's, the server's, each rebound shortcut - which a save
 /// merges entry by entry. Every other value goes whole, the layout above
 /// all: half of one window's docks and half of another's is neither.
-const BY_ENTRY: [&str; 3] = ["voiceover", "server", "keybinds"];
+const BY_ENTRY: [&str; 4] = ["voiceover", "server", "keybinds", "ai"];
 
 /// The interface scales Settings > Appearance offers, smallest first, as
 /// percents of the display's own scale. Nothing on the list - and no value
@@ -473,6 +473,10 @@ pub struct Preferences {
     /// How the voiceover panel was last set up.
     #[serde(default)]
     pub voiceover: VoiceoverPrefs,
+    /// The AI Create page as it was last left: where ComfyUI is, and
+    /// what each generator was last set to make.
+    #[serde(default)]
+    pub ai: AiPrefs,
     /// Settings > General's "Remember layout": the next launch opens with
     /// the panels where this one left them, and the window at its size.
     /// `None` is on; read it through [`Preferences::remembers_layout`].
@@ -564,6 +568,106 @@ impl Default for VoiceoverPrefs {
             mute: true,
             gain_db: 0.0,
             prompt_speed: 1,
+        }
+    }
+}
+
+/// One LoRA row of the AI Create page, as it is remembered.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AiLoraPrefs {
+    /// The LoRA file, as ComfyUI lists it.
+    pub name: String,
+    /// How hard it pulls, 0 to 3.
+    pub strength: f64,
+    /// In the run or not.
+    pub on: bool,
+}
+
+impl Default for AiLoraPrefs {
+    fn default() -> Self {
+        AiLoraPrefs {
+            name: String::new(),
+            strength: 1.0,
+            on: true,
+        }
+    }
+}
+
+/// The AI Create page's choices, kept from one run to the next and one
+/// launch to the next: a model picked once stays picked, and a prompt
+/// half written is still there when the page is opened again. The
+/// pictures in the slots are a project's, and are not kept here.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AiPrefs {
+    /// Where ComfyUI listens.
+    pub address: String,
+    /// Which generator the page opens on: 0 video, 1 image, 2 upscale.
+    pub tab: usize,
+    /// The video prompt as last typed.
+    pub video_prompt: String,
+    /// The video model file.
+    pub video_model: String,
+    /// The video LoRA rows.
+    pub video_loras: Vec<AiLoraPrefs>,
+    /// References (false) or first/last frames (true).
+    pub video_frames: bool,
+    /// A row of the ratios both generators offer.
+    pub video_ratio: usize,
+    /// The video's area in megapixels.
+    pub video_megapixels: f64,
+    /// The video's length in seconds.
+    pub video_seconds: u32,
+    /// The video's steps: 2 or 4.
+    pub video_steps: u32,
+    /// The picture prompt as last typed.
+    pub image_prompt: String,
+    /// The picture model file.
+    pub image_model: String,
+    /// The picture LoRA rows.
+    pub image_loras: Vec<AiLoraPrefs>,
+    /// A row of the ratios.
+    pub image_ratio: usize,
+    /// The picture's area in megapixels.
+    pub image_megapixels: f64,
+    /// Where a made file lands: 0 the bin, 1 inserted at the playhead,
+    /// 2 on a new track at the playhead, 3 swapped into the clip an
+    /// upscale was asked from.
+    pub placement: usize,
+}
+
+impl Default for AiPrefs {
+    fn default() -> Self {
+        let lora = |name: &str, strength: f64| AiLoraPrefs {
+            name: name.to_owned(),
+            strength,
+            on: true,
+        };
+        AiPrefs {
+            address: concat_host::comfy::DEFAULT_ADDRESS.to_owned(),
+            tab: 0,
+            video_prompt: String::new(),
+            video_model: "".to_owned(),
+            video_loras: vec![
+                lora("H3_Motion_BoosterV2.safetensors", 0.5),
+                lora("", 0.2),
+            ],
+            video_frames: false,
+            video_ratio: 0,
+            video_megapixels: 0.8,
+            video_seconds: 5,
+            video_steps: 4,
+            image_prompt: String::new(),
+            image_model: "".to_owned(),
+            image_loras: vec![
+                lora("krea2_darkbrush.safetensors", 0.0),
+                lora("krea2_darkbrush.safetensors", 0.0),
+                lora("krea2_darkbrush.safetensors", 0.0),
+            ],
+            image_ratio: 0,
+            image_megapixels: 1.0,
+            placement: 0,
         }
     }
 }

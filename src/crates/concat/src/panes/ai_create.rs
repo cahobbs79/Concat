@@ -1,0 +1,743 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah
+
+//! The AI Create page: a video, a picture or an upscaled video made by
+//! the ComfyUI on this machine, landing in the bin like anything else
+//! the editor makes.
+//!
+//! The page is a Library page, beside Media and Captions, and its state
+//! lives here the way the speech sheet's lives in its pane: the choices
+//! are remembered in the preferences, the pictures in the slots are a
+//! project's and are not, and a run goes on whether the page is open or
+//! not - the progress pill over the workspace is this same state, read
+//! from the global. One run at a time: the card is one card.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+use concat_core::Halt;
+use concat_doc::model::{LaneId, MediaKind};
+use concat_host::comfy::{self, LoraChoice, Made, Progress, Stage};
+use concat_host::media::MediaSummary;
+
+use crate::doc_view;
+use crate::i18n::t;
+use crate::prefs::AiLoraPrefs;
+use crate::studio::Studio;
+use crate::ui::{AiCreateData, AiLoraData, AiSlotData};
+
+/// A picture in a slot, or the video an upscale was asked for.
+#[derive(Clone, Debug)]
+pub struct AiSource {
+    /// The file on this disk.
+    pub path: PathBuf,
+    /// What the slot calls it.
+    pub name: String,
+    /// Its size, when known: the video's shape follows its frame.
+    pub size: Option<(u32, u32)>,
+    /// Taken off the timeline, so its exact shape is kept.
+    pub from_video: bool,
+}
+
+/// Where a run's file is to land, settled when the run starts so moving
+/// the playhead while it works does not move the landing.
+#[derive(Clone, Debug)]
+pub struct AiPending {
+    /// 0 video, 1 picture, 2 upscale.
+    pub tab: usize,
+    /// 0 the bin, 1 inserted at the playhead, 2 a new track there,
+    /// 3 swapped into `clip`.
+    pub placement: usize,
+    /// The playhead when the run started, in seconds.
+    pub playhead: f64,
+    /// The lane an insert goes on, when one was settled.
+    pub lane: Option<LaneId>,
+    /// The clip an upscale swaps into.
+    pub clip: Option<String>,
+    /// The prompt, for the sidecar kept beside the file.
+    pub prompt: String,
+    /// The whole ask, as JSON for the sidecar.
+    pub sidecar: String,
+    /// The source's name, for naming an upscale after it.
+    pub source_name: Option<String>,
+}
+
+/// Everything that can happen to the AI Create page.
+#[derive(Clone, Debug)]
+pub enum AiMsg {
+    TabChanged(i32),
+    /// The page came up: the model lists are asked for once.
+    Shown,
+    PageShown(bool),
+    AddressEdited(String),
+    TestConnection,
+    Tested(Box<Result<String, String>>),
+    RefreshLists,
+    Lists(Vec<String>, Vec<String>),
+    /// kind 0 models, 1 LoRAs.
+    Search(i32, String),
+    PromptEdited(i32, String),
+    ModelPicked(i32, String),
+    LoraPicked(i32, i32, String),
+    LoraStrength(i32, i32, f32),
+    LoraOn(i32, i32, bool),
+    LoraAdd(i32),
+    LoraRemove(i32, i32),
+    VideoFramesChanged(bool),
+    RatioChanged(i32, i32),
+    MpChanged(i32, f32),
+    SecondsChanged(i32),
+    StepsChanged(i32),
+    PlacementChanged(i32),
+    SeedRandomChanged(bool),
+    SeedEdited(String),
+    /// Slots 0 to 3 are the references, 4 the first frame, 5 the last.
+    /// The file itself is picked in lib.rs, which owns the dialogs.
+    SlotFilePicked(i32, PathBuf),
+    SlotBin(i32, i32),
+    SlotFrame(i32),
+    SlotFrameGrabbed(i32, Box<Result<AiSource, String>>),
+    SlotClear(i32),
+    UpscaleFilePicked(PathBuf),
+    UpscaleBin(i32),
+    Create,
+    Cancel,
+    Progress(Progress),
+    Finished(Box<Result<Vec<(Made, Result<MediaSummary, String>)>, Halt>>),
+}
+
+/// The AI Create page's state.
+pub struct AiCreatePane {
+    pub tab: usize,
+    pub address: String,
+    pub connection: String,
+    pub connected: bool,
+    pub testing: bool,
+    pub video_prompt: String,
+    pub video_model: String,
+    pub video_loras: Vec<LoraChoice>,
+    pub video_frames: bool,
+    pub video_ratio: usize,
+    pub video_mp: f64,
+    /// A row of [`comfy::DURATIONS`].
+    pub video_seconds: usize,
+    /// 0 is 2 steps, 1 is 4.
+    pub video_steps: usize,
+    pub references: [Option<AiSource>; 4],
+    pub first_frame: Option<AiSource>,
+    pub last_frame: Option<AiSource>,
+    pub image_prompt: String,
+    pub image_model: String,
+    pub image_loras: Vec<LoraChoice>,
+    pub image_ratio: usize,
+    pub image_mp: f64,
+    pub placement: usize,
+    pub seed_random: bool,
+    pub seed_text: String,
+    pub upscale_source: Option<AiSource>,
+    /// The clip an upscale was asked from, which it may swap into.
+    pub upscale_clip: Option<String>,
+    /// What ComfyUI said it has.
+    pub models: Vec<String>,
+    pub loras: Vec<String>,
+    /// The picker's matches for the query last typed.
+    pub matches: Vec<String>,
+    pub lists_asked: bool,
+    pub running: bool,
+    pub progress: f32,
+    pub stage: String,
+    pub message: String,
+    pub message_error: bool,
+    pub page_open: bool,
+    pub cancel: Arc<AtomicBool>,
+    pub started: Option<Instant>,
+    pub pending: Option<AiPending>,
+}
+
+impl Default for AiCreatePane {
+    fn default() -> Self {
+        Self::from_prefs(&crate::prefs::AiPrefs::default())
+    }
+}
+
+fn loras_of(rows: &[AiLoraPrefs]) -> Vec<LoraChoice> {
+    rows.iter()
+        .take(4)
+        .map(|row| LoraChoice {
+            name: row.name.clone(),
+            strength: row.strength,
+            on: row.on,
+        })
+        .collect()
+}
+
+fn prefs_of(rows: &[LoraChoice]) -> Vec<AiLoraPrefs> {
+    rows.iter()
+        .map(|row| AiLoraPrefs {
+            name: row.name.clone(),
+            strength: row.strength,
+            on: row.on,
+        })
+        .collect()
+}
+
+impl AiCreatePane {
+    /// The page as it was last left.
+    pub fn from_prefs(prefs: &crate::prefs::AiPrefs) -> Self {
+        AiCreatePane {
+            tab: prefs.tab.min(2),
+            address: prefs.address.clone(),
+            connection: String::new(),
+            connected: false,
+            testing: false,
+            video_prompt: prefs.video_prompt.clone(),
+            video_model: prefs.video_model.clone(),
+            video_loras: loras_of(&prefs.video_loras),
+            video_frames: prefs.video_frames,
+            video_ratio: prefs.video_ratio.min(7),
+            video_mp: prefs.video_megapixels.clamp(0.5, 1.0),
+            video_seconds: comfy::DURATIONS
+                .iter()
+                .position(|seconds| *seconds == prefs.video_seconds)
+                .unwrap_or(1),
+            video_steps: usize::from(prefs.video_steps > 2),
+            references: [None, None, None, None],
+            first_frame: None,
+            last_frame: None,
+            image_prompt: prefs.image_prompt.clone(),
+            image_model: prefs.image_model.clone(),
+            image_loras: loras_of(&prefs.image_loras),
+            image_ratio: prefs.image_ratio.min(7),
+            image_mp: prefs.image_megapixels.clamp(0.5, 1.5),
+            // Placement 3 (replace the clip) needs a clip, which is not
+            // restored; restoring it lit nothing and silently became
+            // a new track at Create.
+            placement: if prefs.placement >= 3 {
+                0
+            } else {
+                prefs.placement
+            },
+            seed_random: true,
+            seed_text: String::new(),
+            upscale_source: None,
+            upscale_clip: None,
+            models: Vec::new(),
+            loras: Vec::new(),
+            matches: Vec::new(),
+            lists_asked: false,
+            running: false,
+            progress: 0.0,
+            stage: String::new(),
+            message: String::new(),
+            message_error: false,
+            page_open: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            started: None,
+            pending: None,
+        }
+    }
+
+    /// The project is closing: a run still going is stopped and
+    /// forgotten, and nothing that names this project's clips or
+    /// files is carried into the next one. Without this the page
+    /// stayed "running" forever in the next project.
+    pub fn release_project(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.running = false;
+        self.pending = None;
+        self.started = None;
+        self.progress = 0.0;
+        self.stage.clear();
+        self.references = [None, None, None, None];
+        self.first_frame = None;
+        self.last_frame = None;
+        self.upscale_source = None;
+        self.upscale_clip = None;
+        if self.placement == 3 {
+            self.placement = 0;
+        }
+    }
+
+    /// The choices, remembered for next time.
+    pub fn save_prefs(&self, studio: &mut Studio) {
+        studio.prefs.ai = crate::prefs::AiPrefs {
+            address: self.address.clone(),
+            tab: self.tab,
+            video_prompt: self.video_prompt.clone(),
+            video_model: self.video_model.clone(),
+            video_loras: prefs_of(&self.video_loras),
+            video_frames: self.video_frames,
+            video_ratio: self.video_ratio,
+            video_megapixels: self.video_mp,
+            video_seconds: comfy::DURATIONS[self.video_seconds.min(5)],
+            video_steps: if self.video_steps == 0 { 2 } else { 4 },
+            image_prompt: self.image_prompt.clone(),
+            image_model: self.image_model.clone(),
+            image_loras: prefs_of(&self.image_loras),
+            image_ratio: self.image_ratio,
+            image_megapixels: self.image_mp,
+            placement: self.placement,
+        };
+        studio.prefs.save(&studio.host.dirs);
+    }
+
+    fn loras_mut(&mut self, tab: i32) -> &mut Vec<LoraChoice> {
+        if tab == 1 {
+            &mut self.image_loras
+        } else {
+            &mut self.video_loras
+        }
+    }
+
+    /// The slot a number names.
+    pub fn slot_mut(&mut self, slot: i32) -> Option<&mut Option<AiSource>> {
+        match slot {
+            0..=3 => self.references.get_mut(slot as usize),
+            4 => Some(&mut self.first_frame),
+            5 => Some(&mut self.last_frame),
+            _ => None,
+        }
+    }
+
+    /// The bin's pictures, in bin order: what the slot pickers list.
+    pub fn bin_images(studio: &Studio) -> Vec<(String, AiSource)> {
+        doc_view::bin(studio.doc())
+            .filter(|(_, item)| item.kind == MediaKind::Image)
+            .map(|(_, item)| {
+                (
+                    item.name.clone(),
+                    AiSource {
+                        path: PathBuf::from(&item.path),
+                        name: item.name.clone(),
+                        size: item.size.map(|size| (size.width.get(), size.height.get())),
+                        from_video: false,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// The bin's videos, in bin order: what the upscale picker lists.
+    pub fn bin_videos(studio: &Studio) -> Vec<(String, AiSource)> {
+        doc_view::bin(studio.doc())
+            .filter(|(_, item)| item.kind == MediaKind::Video)
+            .map(|(_, item)| {
+                (
+                    item.name.clone(),
+                    AiSource {
+                        path: PathBuf::from(&item.path),
+                        name: item.name.clone(),
+                        size: item.size.map(|size| (size.width.get(), size.height.get())),
+                        from_video: true,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// The seed a run uses: the typed one, or a fresh one. A typed seed
+    /// that is not a number is a fresh one, as it was before.
+    pub fn seed(&self) -> u64 {
+        if self.seed_random {
+            comfy::fresh_seed()
+        } else {
+            self.seed_text
+                .trim()
+                .parse::<u64>()
+                .unwrap_or_else(|_| comfy::fresh_seed())
+        }
+    }
+
+    /// The video ask as it stands, for its size and for the run.
+    pub fn video_request(&self) -> comfy::VideoRequest {
+        let governing = if self.video_frames {
+            self.first_frame.as_ref().or(self.last_frame.as_ref())
+        } else {
+            None
+        };
+        comfy::VideoRequest {
+            prompt: self.video_prompt.clone(),
+            model: self.video_model.clone(),
+            loras: self.video_loras.clone(),
+            mode: if self.video_frames {
+                comfy::VideoMode::Frames
+            } else {
+                comfy::VideoMode::Reference
+            },
+            references: self
+                .references
+                .iter()
+                .flatten()
+                .map(|slot| slot.path.clone())
+                .collect(),
+            first_frame: self.first_frame.as_ref().map(|slot| slot.path.clone()),
+            last_frame: self.last_frame.as_ref().map(|slot| slot.path.clone()),
+            frame_size: governing.and_then(|slot| slot.size),
+            frame_from_video: governing.is_some_and(|slot| slot.from_video),
+            ratio: self.video_ratio,
+            megapixels: self.video_mp,
+            seconds: comfy::DURATIONS[self.video_seconds.min(5)],
+            steps: if self.video_steps == 0 { 2 } else { 4 },
+            seed: self.seed(),
+        }
+    }
+
+    /// The picture ask as it stands.
+    pub fn image_request(&self) -> comfy::ImageRequest {
+        comfy::ImageRequest {
+            prompt: self.image_prompt.clone(),
+            model: self.image_model.clone(),
+            loras: self.image_loras.clone(),
+            ratio: self.image_ratio,
+            megapixels: self.image_mp,
+            seed: self.seed(),
+        }
+    }
+
+    /// The page as Slint shows it.
+    pub fn data(&self) -> AiCreateData {
+        let (vw, vh) = comfy::video_size(&self.video_request());
+        let (iw, ih) = comfy::image_size(&self.image_request());
+        AiCreateData {
+            tab: self.tab as i32,
+            address: self.address.as_str().into(),
+            connection: self.connection.as_str().into(),
+            connected: self.connected,
+            testing: self.testing,
+            video_prompt: self.video_prompt.as_str().into(),
+            video_model: self.video_model.as_str().into(),
+            video_frames: self.video_frames,
+            video_ratio: self.video_ratio as i32,
+            video_mp: self.video_mp as f32,
+            video_seconds: self.video_seconds as i32,
+            video_steps: self.video_steps as i32,
+            video_size: format!("{vw} × {vh}").into(),
+            image_prompt: self.image_prompt.as_str().into(),
+            image_model: self.image_model.as_str().into(),
+            image_ratio: self.image_ratio as i32,
+            image_mp: self.image_mp as f32,
+            image_size: format!("{iw} × {ih}").into(),
+            placement: self.placement as i32,
+            seed_random: self.seed_random,
+            seed: self.seed_text.as_str().into(),
+            upscale_source: self
+                .upscale_source
+                .as_ref()
+                .map(|source| source.name.as_str())
+                .unwrap_or_default()
+                .into(),
+            upscale_can_swap: self.upscale_clip.is_some(),
+            running: self.running,
+            page_open: self.page_open,
+            progress: self.progress,
+            stage: self.stage.as_str().into(),
+            message: self.message.as_str().into(),
+            message_error: self.message_error,
+        }
+    }
+
+    pub fn lora_rows(rows: &[LoraChoice]) -> Vec<AiLoraData> {
+        rows.iter()
+            .map(|row| AiLoraData {
+                name: row.name.as_str().into(),
+                strength: row.strength as f32,
+                on: row.on,
+            })
+            .collect()
+    }
+
+    pub fn slot_data(slot: &Option<AiSource>) -> AiSlotData {
+        AiSlotData {
+            name: slot
+                .as_ref()
+                .map(|source| source.name.as_str())
+                .unwrap_or_default()
+                .into(),
+            filled: slot.is_some(),
+        }
+    }
+
+    /// Applies one message. The studio is the rest of the window; while
+    /// this runs the studio's copy of the pane is a blank it must not
+    /// read.
+    pub fn update(&mut self, msg: AiMsg, studio: &mut Studio) {
+        match msg {
+            AiMsg::TabChanged(tab) => {
+                self.tab = (tab.max(0) as usize).min(2);
+                if self.tab != 2 && self.placement == 3 {
+                    self.placement = 0;
+                }
+                self.save_prefs(studio);
+            }
+            AiMsg::Shown => {
+                self.page_open = true;
+                if !self.lists_asked {
+                    self.lists_asked = true;
+                    self.ask_lists();
+                }
+            }
+            AiMsg::PageShown(shown) => {
+                self.page_open = shown;
+                if shown && !self.lists_asked {
+                    self.lists_asked = true;
+                    self.ask_lists();
+                }
+            }
+            AiMsg::AddressEdited(text) => {
+                self.address = text;
+                self.connected = false;
+                self.connection.clear();
+                self.save_prefs(studio);
+            }
+            AiMsg::TestConnection => self.test_connection(),
+            AiMsg::Tested(result) => {
+                self.testing = false;
+                match *result {
+                    Ok(words) => {
+                        self.connected = true;
+                        self.connection = words;
+                        self.ask_lists();
+                    }
+                    Err(error) => {
+                        self.connected = false;
+                        self.connection = error;
+                    }
+                }
+            }
+            AiMsg::RefreshLists => {
+                self.lists_asked = true;
+                self.ask_lists();
+                self.message = t("ai.refreshingLists");
+                self.message_error = false;
+            }
+            AiMsg::Lists(models, loras) => {
+                let (found_m, found_l) = (models.len(), loras.len());
+                if !models.is_empty() {
+                    self.models = models;
+                }
+                if !loras.is_empty() {
+                    self.loras = loras;
+                }
+                if found_m > 0 || found_l > 0 {
+                    self.connected = true;
+                    if self.connection.is_empty() {
+                        self.connection = t("ai.connected");
+                    }
+                    self.message =
+                        crate::i18n::tf("ai.listsReady", &[&self.models.len(), &self.loras.len()]);
+                    self.message_error = false;
+                }
+            }
+            AiMsg::Search(kind, query) => {
+                let list = if kind == 1 { &self.loras } else { &self.models };
+                let query = query.trim().to_lowercase();
+                self.matches = list
+                    .iter()
+                    .filter(|name| query.is_empty() || name.to_lowercase().contains(&query))
+                    .take(300)
+                    .cloned()
+                    .collect();
+            }
+            AiMsg::PromptEdited(tab, text) => {
+                if tab == 1 {
+                    self.image_prompt = text;
+                } else {
+                    self.video_prompt = text;
+                }
+                self.save_prefs(studio);
+            }
+            AiMsg::ModelPicked(tab, name) => {
+                if tab == 1 {
+                    self.image_model = name;
+                } else {
+                    self.video_model = name;
+                }
+                self.save_prefs(studio);
+            }
+            AiMsg::LoraPicked(tab, row, name) => {
+                if let Some(lora) = self.loras_mut(tab).get_mut(row.max(0) as usize) {
+                    lora.name = name;
+                    lora.on = true;
+                }
+                self.save_prefs(studio);
+            }
+            AiMsg::LoraStrength(tab, row, value) => {
+                if let Some(lora) = self.loras_mut(tab).get_mut(row.max(0) as usize)
+                    && value.is_finite()
+                {
+                    lora.strength = f64::from(value).clamp(0.0, 3.0);
+                }
+                self.save_prefs(studio);
+            }
+            AiMsg::LoraOn(tab, row, on) => {
+                if let Some(lora) = self.loras_mut(tab).get_mut(row.max(0) as usize) {
+                    lora.on = on;
+                }
+                self.save_prefs(studio);
+            }
+            AiMsg::LoraAdd(tab) => {
+                let rows = self.loras_mut(tab);
+                if rows.len() < 4 {
+                    rows.push(LoraChoice {
+                        name: String::new(),
+                        strength: 1.0,
+                        on: true,
+                    });
+                }
+                self.save_prefs(studio);
+            }
+            AiMsg::LoraRemove(tab, row) => {
+                let rows = self.loras_mut(tab);
+                let row = row.max(0) as usize;
+                if row < rows.len() {
+                    rows.remove(row);
+                }
+                self.save_prefs(studio);
+            }
+            AiMsg::VideoFramesChanged(frames) => {
+                self.video_frames = frames;
+                self.save_prefs(studio);
+            }
+            AiMsg::RatioChanged(tab, index) => {
+                let index = (index.max(0) as usize).min(7);
+                if tab == 1 {
+                    self.image_ratio = index;
+                } else {
+                    self.video_ratio = index;
+                }
+                self.save_prefs(studio);
+            }
+            AiMsg::MpChanged(tab, value) => {
+                if value.is_finite() {
+                    if tab == 1 {
+                        self.image_mp = f64::from(value).clamp(0.5, 1.5);
+                    } else {
+                        self.video_mp = f64::from(value).clamp(0.5, 1.0);
+                    }
+                }
+                self.save_prefs(studio);
+            }
+            AiMsg::SecondsChanged(index) => {
+                self.video_seconds = (index.max(0) as usize).min(5);
+                self.save_prefs(studio);
+            }
+            AiMsg::StepsChanged(index) => {
+                self.video_steps = (index.max(0) as usize).min(1);
+                self.save_prefs(studio);
+            }
+            AiMsg::PlacementChanged(index) => {
+                self.placement = (index.max(0) as usize).min(3);
+                self.save_prefs(studio);
+            }
+            AiMsg::SeedRandomChanged(random) => self.seed_random = random,
+            AiMsg::SeedEdited(text) => self.seed_text = text,
+            AiMsg::SlotFilePicked(slot, path) => {
+                let source = AiSource {
+                    name: path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    size: image::image_dimensions(&path).ok(),
+                    from_video: false,
+                    path,
+                };
+                if let Some(held) = self.slot_mut(slot) {
+                    *held = Some(source);
+                }
+                self.message.clear();
+            }
+            AiMsg::SlotBin(slot, index) => {
+                let images = Self::bin_images(studio);
+                if let Some((_, source)) = images.into_iter().nth(index.max(0) as usize)
+                    && let Some(held) = self.slot_mut(slot)
+                {
+                    *held = Some(source);
+                }
+                self.message.clear();
+            }
+            AiMsg::SlotFrame(slot) => self.grab_frame(slot, studio),
+            AiMsg::SlotFrameGrabbed(slot, result) => match *result {
+                Ok(source) => {
+                    // The mode the slot belongs to, so the picture
+                    // is not hidden in the other mode's slots.
+                    self.video_frames = slot >= 4;
+                    if let Some(held) = self.slot_mut(slot) {
+                        *held = Some(source);
+                    }
+                    self.tab = 0;
+                    self.message = t("ai.frameReady");
+                    self.message_error = false;
+                    self.save_prefs(studio);
+                }
+                Err(error) => {
+                    self.message = error;
+                    self.message_error = true;
+                }
+            },
+            AiMsg::SlotClear(slot) => {
+                if let Some(held) = self.slot_mut(slot) {
+                    *held = None;
+                }
+            }
+            AiMsg::UpscaleFilePicked(path) => {
+                self.upscale_source = Some(AiSource {
+                    name: path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    size: None,
+                    from_video: true,
+                    path,
+                });
+                self.upscale_clip = None;
+                if self.placement == 3 {
+                    self.placement = 0;
+                }
+                self.message.clear();
+            }
+            AiMsg::UpscaleBin(index) => {
+                let videos = Self::bin_videos(studio);
+                if let Some((_, source)) = videos.into_iter().nth(index.max(0) as usize) {
+                    self.upscale_source = Some(source);
+                    self.upscale_clip = None;
+                    if self.placement == 3 {
+                        self.placement = 0;
+                    }
+                }
+                self.message.clear();
+            }
+            AiMsg::Create => self.begin(studio),
+            AiMsg::Cancel => {
+                self.cancel
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                self.stage = t("ai.stopping");
+            }
+            AiMsg::Progress(progress) => {
+                if self.running {
+                    self.progress = self.progress.max(progress.fraction);
+                    let words = match progress.stage {
+                        Stage::Uploading => t("ai.stageUploading"),
+                        Stage::Loading => t("ai.stageLoading"),
+                        Stage::Encoding => t("ai.stageEncoding"),
+                        Stage::Sampling => t("ai.stageSampling"),
+                        Stage::Decoding => t("ai.stageDecoding"),
+                        Stage::Saving => t("ai.stageSaving"),
+                    };
+                    let elapsed = self
+                        .started
+                        .map(|at| at.elapsed().as_secs())
+                        .unwrap_or_default();
+                    self.stage = if elapsed > 0 {
+                        format!("{words} · {elapsed}s")
+                    } else {
+                        words
+                    };
+                }
+            }
+            AiMsg::Finished(result) => self.finish(*result, studio),
+        }
+    }
+}

@@ -1,0 +1,730 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Jareer Abdullah
+
+//! AI Create's runs: asking ComfyUI, grabbing the frame the playhead is
+//! parked on, and landing what came back - in the bin, inserted at the
+//! playhead, on a new track, or swapped into the clip an upscale was
+//! asked from. The page's state is the pane's; this is the work.
+
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use concat_core::Halt;
+use concat_doc::model::{MediaKind, MediaOrigin};
+use concat_host::comfy::{self, Client};
+
+use super::*;
+use crate::panes::Msg;
+use crate::panes::ai_create::{AiCreatePane, AiMsg, AiPending, AiSource};
+
+impl AiCreatePane {
+    /// The model and LoRA lists, asked of ComfyUI on a worker.
+    pub fn ask_lists(&mut self) {
+        let address = self.address.clone();
+        spawn(
+            move || Client::new(&address).lists(),
+            |studio, _, _, (models, loras)| {
+                studio.handle(Msg::AiCreate(AiMsg::Lists(models, loras)));
+            },
+        );
+    }
+
+    /// Whether ComfyUI answers at the address typed.
+    pub fn test_connection(&mut self) {
+        if self.testing {
+            return;
+        }
+        self.testing = true;
+        self.connection = t("ai.testingWords");
+        let address = self.address.clone();
+        spawn(
+            move || Client::new(&address).test(),
+            |studio, _, _, result| {
+                studio.handle(Msg::AiCreate(AiMsg::Tested(Box::new(result))));
+            },
+        );
+    }
+
+    /// The frame the playhead is parked on, whole - every track, as the
+    /// monitor shows it - written into the project's ai/frames folder
+    /// and put in `slot`. The same composite Save Frame As writes.
+    pub fn grab_frame(&mut self, slot: i32, studio: &mut Studio) {
+        if studio.playing {
+            studio.pause();
+        }
+        let Some((clips, settings)) = studio.preview_clips() else {
+            self.message = t("ai.openProjectFirst");
+            self.message_error = true;
+            return;
+        };
+        let Some(project_dir) = studio
+            .session
+            .as_ref()
+            .map(|session| std::path::PathBuf::from(session.path()))
+        else {
+            self.message = t("ai.openProjectFirst");
+            self.message_error = true;
+            return;
+        };
+        let (width, height) = studio.output_size();
+        let frame = doc_view::sequence(studio.doc()).map(|sequence| sequence.frame.clone());
+        let (color_space, canvas) =
+            frame.map_or((concat_export::ColorSpace::Sdr, [0, 0, 0, 255]), |f| {
+                (
+                    concat_export::ColorSpace::of(&f.color),
+                    [f.canvas.r, f.canvas.g, f.canvas.b, f.canvas.a],
+                )
+            });
+        let spec = concat_host::preview::FrameSpec {
+            time: f64::from(studio.playhead),
+            width,
+            height,
+            moving: false,
+            proxy: false,
+            color_space,
+            canvas,
+            nearest: false,
+        };
+        let monitor = studio.host.monitor.clone();
+        let at = studio.playhead;
+        self.message = t("ai.grabbingFrame");
+        self.message_error = false;
+        spawn_in_project(
+            move || -> Result<AiSource, String> {
+                let pixels = monitor
+                    .frame(clips, &settings, spec)
+                    .map_err(|error| format!("{}: {error}", t("ai.frameFailed")))?;
+                let image = image::RgbaImage::from_raw(width, height, pixels)
+                    .ok_or_else(|| t("ai.frameFailed"))?;
+                let folder = project_dir.join("ai").join("frames");
+                std::fs::create_dir_all(&folder)
+                    .map_err(|error| format!("{}: {error}", t("ai.frameFailed")))?;
+                // A fresh name each grab, so an earlier frame a slot
+                // still holds is never written over.
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|since| since.as_millis())
+                    .unwrap_or(0);
+                let name = format!("frame-{at:.2}s-{stamp}.png");
+                let path = folder.join(&name);
+                image
+                    .save(&path)
+                    .map_err(|error| format!("{}: {error}", t("ai.frameFailed")))?;
+                Ok(AiSource {
+                    path,
+                    name,
+                    size: Some((width, height)),
+                    from_video: true,
+                })
+            },
+            move |studio, _, _, result| {
+                studio.handle(Msg::AiCreate(AiMsg::SlotFrameGrabbed(
+                    slot,
+                    Box::new(result),
+                )));
+            },
+        );
+    }
+
+    /// One run, whole: validated, remembered, and handed to a worker.
+    /// Where the file lands is settled now, not when it comes back.
+    pub fn begin(&mut self, studio: &mut Studio) {
+        if self.running {
+            self.message = t("ai.alreadyWorking");
+            self.message_error = true;
+            return;
+        }
+        let Some(project_dir) = studio
+            .session
+            .as_ref()
+            .map(|session| std::path::PathBuf::from(session.path()))
+        else {
+            self.message = t("ai.openProjectFirst");
+            self.message_error = true;
+            return;
+        };
+        let tab = self.tab;
+        let placement = if tab == 2 && self.placement == 3 && self.upscale_clip.is_some() {
+            3
+        } else {
+            self.placement.min(2)
+        };
+        // The lane an insert goes on: the selected clip's, else the
+        // topmost lane with a picture under the playhead, else the top
+        // lane there is.
+        let playhead = f64::from(studio.playhead);
+        let lane = studio
+            .sole_selection()
+            .and_then(|id| studio.clip(&id).map(|clip| clip.lane))
+            .or_else(|| {
+                doc_view::items(studio.doc())
+                    .into_iter()
+                    .filter(|(_, item)| {
+                        doc_view::start_s(item) <= playhead
+                            && playhead < doc_view::end_s(item)
+                            && studio.kind(item).is_visual()
+                    })
+                    .last()
+                    .map(|(_, item)| item.lane)
+            })
+            .or_else(|| doc_view::lanes(studio.doc()).last().copied());
+        if placement == 1 {
+            let Some(lane) = lane else {
+                self.message = t("ai.noTrack");
+                self.message_error = true;
+                return;
+            };
+            if studio.lane_locked(lane) {
+                self.message = t("ai.trackLocked");
+                self.message_error = true;
+                return;
+            }
+        }
+        if placement == 3
+            && self
+                .upscale_clip
+                .as_deref()
+                .and_then(|id| studio.clip(id))
+                .is_none()
+        {
+            self.message = t("ai.clipGone");
+            self.message_error = true;
+            return;
+        }
+
+        let folder = project_dir.join("ai");
+        let address = self.address.clone();
+        let (prompt, source_name, sidecar, video, image) = match tab {
+            0 => {
+                if self.video_prompt.trim().is_empty() {
+                    self.message = t("ai.writePromptFirst");
+                    self.message_error = true;
+                    return;
+                }
+                if self.video_model.trim().is_empty() {
+                    self.message = t("ai.pickModelFirst");
+                    self.message_error = true;
+                    return;
+                }
+                let request = self.video_request();
+                let sidecar = serde_json::json!({
+                    "kind": "video",
+                    "prompt": request.prompt,
+                    "model": request.model,
+                    "loras": request.loras.iter().map(|lora| serde_json::json!({
+                        "name": lora.name, "strength": lora.strength, "on": lora.on,
+                    })).collect::<Vec<_>>(),
+                    "frames": self.video_frames,
+                    "ratio": self.video_ratio,
+                    "megapixels": request.megapixels,
+                    "seconds": request.seconds,
+                    "steps": request.steps,
+                    "seed": request.seed,
+                })
+                .to_string();
+                (request.prompt.clone(), None, sidecar, Some(request), None)
+            }
+            1 => {
+                if self.image_prompt.trim().is_empty() {
+                    self.message = t("ai.writePromptFirst");
+                    self.message_error = true;
+                    return;
+                }
+                if self.image_model.trim().is_empty() {
+                    self.message = t("ai.pickModelFirst");
+                    self.message_error = true;
+                    return;
+                }
+                let request = self.image_request();
+                let sidecar = serde_json::json!({
+                    "kind": "image",
+                    "prompt": request.prompt,
+                    "model": request.model,
+                    "loras": request.loras.iter().map(|lora| serde_json::json!({
+                        "name": lora.name, "strength": lora.strength, "on": lora.on,
+                    })).collect::<Vec<_>>(),
+                    "ratio": self.image_ratio,
+                    "megapixels": request.megapixels,
+                    "seed": request.seed,
+                })
+                .to_string();
+                (request.prompt.clone(), None, sidecar, None, Some(request))
+            }
+            _ => {
+                let Some(source) = self.upscale_source.clone() else {
+                    self.message = t("ai.pickVideoFirst");
+                    self.message_error = true;
+                    return;
+                };
+                let sidecar = serde_json::json!({
+                    "kind": "upscale",
+                    "source": source.name,
+                })
+                .to_string();
+                (
+                    String::new(),
+                    Some(source.name.clone()),
+                    sidecar,
+                    None,
+                    None,
+                )
+            }
+        };
+
+        self.save_prefs(studio);
+        self.pending = Some(AiPending {
+            tab,
+            placement,
+            playhead,
+            lane,
+            clip: self.upscale_clip.clone(),
+            prompt,
+            sidecar,
+            source_name,
+        });
+        self.cancel.store(false, Ordering::Relaxed);
+        let cancel = std::sync::Arc::clone(&self.cancel);
+        self.running = true;
+        self.progress = 0.0;
+        self.stage = t("ai.stageLoading");
+        self.message.clear();
+        self.message_error = false;
+        self.started = Some(Instant::now());
+
+        let upscale = (tab == 2).then(|| comfy::UpscaleRequest {
+            source: self
+                .upscale_source
+                .as_ref()
+                .map(|source| source.path.clone())
+                .unwrap_or_default(),
+        });
+        let epoch = crate::host::project_epoch();
+        spawn_long_in_project(
+            move || {
+                let client = Client::new(&address);
+                let mut report = |progress: comfy::Progress| {
+                    on_ui_in_project(epoch, move |studio, _, _| {
+                        studio.handle(Msg::AiCreate(AiMsg::Progress(progress)));
+                    });
+                };
+                let made = if let Some(request) = &video {
+                    client.make_video(request, &folder, &cancel, &mut report)
+                } else if let Some(request) = &image {
+                    client.make_image(request, &folder, &cancel, &mut report)
+                } else if let Some(request) = &upscale {
+                    client.upscale_video(request, &folder, &cancel, &mut report)
+                } else {
+                    Err(Halt::Failed("nothing was asked for".into()))
+                };
+                made.map(|files| {
+                    files
+                        .into_iter()
+                        .map(|file| {
+                            let summary = concat_host::media::probe(&file.path.to_string_lossy());
+                            (file, summary)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            },
+            |studio, _, _, result| {
+                studio.handle(Msg::AiCreate(AiMsg::Finished(Box::new(result))));
+            },
+        );
+    }
+
+    /// A run is done: the files land in the bin under Generated › AI,
+    /// with the ask kept beside each, and where the run said they
+    /// should go on the timeline.
+    pub fn finish(
+        &mut self,
+        result: Result<
+            Vec<(
+                comfy::Made,
+                Result<concat_host::media::MediaSummary, String>,
+            )>,
+            Halt,
+        >,
+        studio: &mut Studio,
+    ) {
+        self.running = false;
+        self.started = None;
+        let pending = self.pending.take();
+        let files = match result {
+            Ok(files) => files,
+            Err(Halt::Cancelled) => {
+                self.message = t("ai.stopped");
+                self.message_error = false;
+                self.stage.clear();
+                self.progress = 0.0;
+                return;
+            }
+            Err(Halt::Failed(error)) => {
+                self.message = error.clone();
+                self.message_error = true;
+                self.stage.clear();
+                self.progress = 0.0;
+                if !self.page_open {
+                    studio.notify(&error, true);
+                }
+                return;
+            }
+        };
+        let Some(pending) = pending else {
+            return;
+        };
+        self.progress = 1.0;
+        self.stage.clear();
+
+        let mut landed: Vec<MediaId> = Vec::new();
+        for (made, summary) in &files {
+            // The ask, beside the file, so its prompt can be used again
+            // from the bin card's menu.
+            let sidecar = made.path.with_extension(format!(
+                "{}.json",
+                made.path
+                    .extension()
+                    .map(|ext| ext.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ));
+            if let Err(error) = std::fs::write(&sidecar, &pending.sidecar) {
+                log::warn!(
+                    "ai: the sidecar {} was not written: {error}",
+                    sidecar.display()
+                );
+            }
+            let summary = match summary {
+                Ok(summary) => summary,
+                Err(error) => {
+                    self.message = tf("ai.madeButUnread", &[&made.filename, error]);
+                    self.message_error = true;
+                    continue;
+                }
+            };
+            let mut media = summary.to_new_media();
+            media.origin = Some(MediaOrigin::Ai);
+            if pending.tab == 2
+                && let Some(source) = &pending.source_name
+            {
+                media.name = format!("{source} (upscaled)");
+            }
+            let path = media.path.clone();
+            if pending.placement == 3 {
+                // Swapped into the clip it was asked from, whole-file
+                // for whole-file, so its trims and effects stand.
+                let Some(item) = pending
+                    .clip
+                    .as_deref()
+                    .and_then(|id| doc_view::parse::<ItemId>(id))
+                else {
+                    self.message = t("ai.clipGone");
+                    self.message_error = true;
+                    continue;
+                };
+                studio.apply(Command::ReplaceClipMedia {
+                    item,
+                    file: media,
+                    enhanced: false,
+                    copy_start: doc_view::dur(0.0),
+                    source_start: None,
+                });
+                if let Some(id) = studio.media_at_path(&path) {
+                    landed.push(id);
+                }
+            } else {
+                let created = studio
+                    .apply(Command::AddMedia { media })
+                    .and_then(|id| id.typed::<MediaId>())
+                    .or_else(|| studio.media_at_path(&path));
+                if let Some(id) = created {
+                    landed.push(id);
+                }
+            }
+        }
+        if landed.is_empty() {
+            if self.message.is_empty() {
+                self.message = t("ai.nothingLanded");
+                self.message_error = true;
+            }
+            return;
+        }
+
+        // Onto the timeline where the run said, first file only: a run
+        // makes one file, and a second would be a surprise.
+        let first = landed[0];
+        match pending.placement {
+            1 => {
+                if let Some(lane) = pending.lane {
+                    // Split whatever the playhead cuts on that lane, so
+                    // the insert pushes the tail right whole.
+                    let at = doc_view::tick(pending.playhead);
+                    let straddling: Vec<ItemId> = doc_view::on_lane(studio.doc(), lane)
+                        .filter(|(_, item)| {
+                            doc_view::start_s(item) < pending.playhead
+                                && pending.playhead < doc_view::end_s(item)
+                        })
+                        .map(|(id, _)| id)
+                        .collect();
+                    if !straddling.is_empty() {
+                        studio.apply(Command::SplitClips {
+                            items: straddling,
+                            at,
+                        });
+                    }
+                    let created = studio.apply(Command::AddClip {
+                        media: first,
+                        lane,
+                        start: at,
+                        ripple: true,
+                    });
+                    if let Some(id) = created.and_then(|id| id.typed::<ItemId>()) {
+                        studio.selection = vec![id.to_string()];
+                    }
+                }
+            }
+            2 => {
+                let lane = studio
+                    .apply(Command::AddTrack { bottom: false })
+                    .and_then(|id| id.typed::<LaneId>())
+                    .or_else(|| doc_view::lanes(studio.doc()).last().copied());
+                if let Some(lane) = lane {
+                    let created = studio.apply(Command::AddClip {
+                        media: first,
+                        lane,
+                        start: doc_view::tick(pending.playhead),
+                        ripple: false,
+                    });
+                    if let Some(id) = created.and_then(|id| id.typed::<ItemId>()) {
+                        studio.selection = vec![id.to_string()];
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        studio.media.filter = MediaFilter::Ai;
+        studio.media.selected.clear();
+        for id in &landed {
+            studio.media.selected.insert(id.to_string());
+        }
+        if pending.placement == 0 {
+            studio.media_jump += 1;
+        }
+        studio.request_preview();
+        let words = match pending.placement {
+            1 => t("ai.doneInserted"),
+            2 => t("ai.doneNewTrack"),
+            3 => t("ai.doneSwapped"),
+            _ => t("ai.doneInBin"),
+        };
+        self.message = words.clone();
+        self.message_error = false;
+        studio.notify(&words, false);
+    }
+}
+
+impl Studio {
+    /// The AI Create page, turned to in the Library, on `tab`.
+    pub fn open_ai(&mut self, tab: usize) {
+        self.ai.tab = tab.min(2);
+        self.ai_jump += 1;
+        if !self.ai.lists_asked {
+            self.ai.lists_asked = true;
+            let mut pane = std::mem::take(&mut self.ai);
+            pane.ask_lists();
+            self.ai = pane;
+        }
+    }
+
+    /// A clip's frame into a slot, and the Video tab ready for words.
+    /// Slot 4 is the first frame - "create a video from this frame" -
+    /// 0 a reference, 5 the last frame.
+    pub fn ai_frame_from_clip(&mut self, slot: i32) {
+        self.open_ai(0);
+        self.handle(Msg::AiCreate(AiMsg::SlotFrame(slot)));
+    }
+
+    /// A timeline clip's file as the upscale source, keeping the clip
+    /// so the result may swap into it.
+    pub fn ai_upscale_clip(&mut self, id: &str) {
+        let Some(clip) = self.clip(id).cloned() else {
+            return;
+        };
+        let Some(media) = doc_view::media_of(self.doc(), &clip).cloned() else {
+            self.notify(&t("ai.clipHasNoFile"), true);
+            return;
+        };
+        if media.kind != MediaKind::Video {
+            self.notify(&t("ai.onlyVideoUpscales"), true);
+            return;
+        }
+        self.ai.upscale_source = Some(AiSource {
+            path: std::path::PathBuf::from(&media.path),
+            name: media.name.clone(),
+            size: media.size.map(|size| (size.width.get(), size.height.get())),
+            from_video: true,
+        });
+        self.ai.upscale_clip = Some(id.to_owned());
+        self.ai.placement = 3;
+        self.open_ai(2);
+    }
+
+    /// A bin video as the upscale source.
+    pub fn ai_upscale_media(&mut self, id: &str) {
+        let Some(media) = doc_view::parse::<MediaId>(id)
+            .and_then(|id| doc_view::media(self.doc(), id))
+            .cloned()
+        else {
+            return;
+        };
+        if media.kind != MediaKind::Video {
+            self.notify(&t("ai.onlyVideoUpscales"), true);
+            return;
+        }
+        self.ai.upscale_source = Some(AiSource {
+            path: std::path::PathBuf::from(&media.path),
+            name: media.name.clone(),
+            size: media.size.map(|size| (size.width.get(), size.height.get())),
+            from_video: true,
+        });
+        self.ai.upscale_clip = None;
+        if self.ai.placement == 3 {
+            self.ai.placement = 0;
+        }
+        self.open_ai(2);
+    }
+
+    /// A bin picture into a slot.
+    pub fn ai_use_media(&mut self, slot: i32, id: &str) {
+        let Some(media) = doc_view::parse::<MediaId>(id)
+            .and_then(|id| doc_view::media(self.doc(), id))
+            .cloned()
+        else {
+            return;
+        };
+        if media.kind != MediaKind::Image {
+            self.notify(&t("ai.onlyPictureSlots"), true);
+            return;
+        }
+        if slot >= 4 {
+            self.ai.video_frames = true;
+        } else {
+            self.ai.video_frames = false;
+        }
+        if let Some(held) = self.ai.slot_mut(slot) {
+            *held = Some(AiSource {
+                path: std::path::PathBuf::from(&media.path),
+                name: media.name.clone(),
+                size: media.size.map(|size| (size.width.get(), size.height.get())),
+                from_video: false,
+            });
+        }
+        self.open_ai(0);
+    }
+
+    /// A made file's prompt and choices back on the page, from the
+    /// sidecar kept beside it.
+    pub fn ai_reuse_prompt(&mut self, id: &str) {
+        let Some(media) = doc_view::parse::<MediaId>(id)
+            .and_then(|id| doc_view::media(self.doc(), id))
+            .cloned()
+        else {
+            return;
+        };
+        let path = std::path::PathBuf::from(&media.path);
+        let sidecar = path.with_extension(format!(
+            "{}.json",
+            path.extension()
+                .map(|ext| ext.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ));
+        let Ok(text) = std::fs::read_to_string(&sidecar) else {
+            self.notify(&t("ai.noPromptKept"), true);
+            return;
+        };
+        let Ok(ask) = serde_json::from_str::<serde_json::Value>(&text) else {
+            self.notify(&t("ai.noPromptKept"), true);
+            return;
+        };
+        let loras = |ask: &serde_json::Value| -> Vec<comfy::LoraChoice> {
+            ask.get("loras")
+                .and_then(|rows| rows.as_array())
+                .map(|rows| {
+                    rows.iter()
+                        .take(4)
+                        .map(|row| comfy::LoraChoice {
+                            name: row
+                                .get("name")
+                                .and_then(|name| name.as_str())
+                                .unwrap_or_default()
+                                .to_owned(),
+                            strength: row
+                                .get("strength")
+                                .and_then(|strength| strength.as_f64())
+                                .unwrap_or(1.0),
+                            on: row.get("on").and_then(|on| on.as_bool()).unwrap_or(true),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        match ask.get("kind").and_then(|kind| kind.as_str()) {
+            Some("image") => {
+                self.ai.image_prompt = ask
+                    .get("prompt")
+                    .and_then(|prompt| prompt.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                if let Some(model) = ask.get("model").and_then(|model| model.as_str()) {
+                    self.ai.image_model = model.to_owned();
+                }
+                self.ai.image_loras = loras(&ask);
+                if let Some(ratio) = ask.get("ratio").and_then(|ratio| ratio.as_u64()) {
+                    self.ai.image_ratio = (ratio as usize).min(7);
+                }
+                if let Some(mp) = ask.get("megapixels").and_then(|mp| mp.as_f64()) {
+                    self.ai.image_mp = mp.clamp(0.5, 1.5);
+                }
+                self.open_ai(1);
+            }
+            Some("video") => {
+                self.ai.video_prompt = ask
+                    .get("prompt")
+                    .and_then(|prompt| prompt.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                if let Some(model) = ask.get("model").and_then(|model| model.as_str()) {
+                    self.ai.video_model = model.to_owned();
+                }
+                self.ai.video_loras = loras(&ask);
+                self.ai.video_frames = ask
+                    .get("frames")
+                    .and_then(|frames| frames.as_bool())
+                    .unwrap_or(false);
+                if let Some(ratio) = ask.get("ratio").and_then(|ratio| ratio.as_u64()) {
+                    self.ai.video_ratio = (ratio as usize).min(7);
+                }
+                if let Some(mp) = ask.get("megapixels").and_then(|mp| mp.as_f64()) {
+                    self.ai.video_mp = mp.clamp(0.5, 1.0);
+                }
+                if let Some(seconds) = ask.get("seconds").and_then(|seconds| seconds.as_u64()) {
+                    self.ai.video_seconds = comfy::DURATIONS
+                        .iter()
+                        .position(|held| u64::from(*held) == seconds)
+                        .unwrap_or(1);
+                }
+                if let Some(steps) = ask.get("steps").and_then(|steps| steps.as_u64()) {
+                    self.ai.video_steps = usize::from(steps > 2);
+                }
+                self.open_ai(0);
+            }
+            _ => {
+                self.notify(&t("ai.noPromptKept"), true);
+                return;
+            }
+        }
+        let mut pane = std::mem::take(&mut self.ai);
+        pane.save_prefs(self);
+        self.ai = pane;
+        self.notify(&t("ai.promptBack"), false);
+    }
+}
