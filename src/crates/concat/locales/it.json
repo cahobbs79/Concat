@@ -133,7 +133,7 @@
   "ai.seedRandom": "Random",
   "ai.selectModelFile": "Select model file…",
   "ai.shape": "Shape",
-  "ai.shapeFromProject": "Shape follows the project, from the timeline frame. Press a shape to change it.",
+  "ai.shapeFromClip": "Shape follows the clip, from the timeline frame. Press a shape to change it.",
   "ai.shelf": "AI",
   "ai.size": "Size",
   "ai.slotDropHint": "Nothing yet - drop a picture here",

@@ -46,7 +46,7 @@ export struct AiCreateData {
     /// First/last frames rather than references.
     video-frames: bool,
     video-ratio: int,
-    /// The shape is the project's, from a timeline frame, until a
+    /// The shape is the clip's, from a timeline frame, until a
     /// shape button is pressed.
     video-ratio-project: bool,
     video-mp: float,
@@ -998,7 +998,7 @@ export component AiCreatePage inherits VerticalLayout {
             }
         }
         if AiCreate.data.video-ratio-project: Text {
-            text: I18n.t("ai.shapeFromProject");
+            text: I18n.t("ai.shapeFromClip");
             color: Theme.fg-muted;
             font-size: Theme.fs;
             wrap: word-wrap;

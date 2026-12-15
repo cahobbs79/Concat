@@ -17,6 +17,108 @@ use super::*;
 use crate::panes::Msg;
 use crate::panes::ai_create::{AiCreatePane, AiMsg, AiPending, AiSource};
 
+/// The shape a timeline frame lends the video, and the part of the
+/// composite that is that clip's picture: the clip's own ratio, not
+/// the project's - a 9:16 clip in a 16:9 project makes a 9:16 video.
+/// The selected clip wins when it is under the playhead; else the
+/// topmost footage there, else the topmost still. `None` when no
+/// picture clip with a known size is under the playhead, and the
+/// project's shape governs as before. The crop is the clip's drawn
+/// rectangle - contain-fitted, scaled, offset - so the grabbed
+/// picture is the clip's frame, not the pillarboxed composite; a
+/// turned or animated clip keeps the whole composite and lends its
+/// ratio alone.
+fn frame_shape(
+    clips: &[concat_export::ExportClip],
+    at: f64,
+    frame: (u32, u32),
+    preferred: Option<(&str, f64)>,
+) -> Option<((u32, u32), Option<(u32, u32, u32, u32)>)> {
+    let picture = |clip: &concat_export::ExportClip| {
+        matches!(
+            clip.kind,
+            concat_export::ClipKind::Video | concat_export::ClipKind::Image
+        ) && !clip.hidden
+            && clip.duration > 0.0
+            && clip.start <= at
+            && at < clip.start + clip.duration
+            && clip.media_width.is_some_and(|w| w > 0)
+            && clip.media_height.is_some_and(|h| h > 0)
+    };
+    let clip = preferred
+        .and_then(|(path, start)| {
+            clips.iter().find(|clip| {
+                picture(clip) && clip.path == path && (clip.start - start).abs() < 1e-6
+            })
+        })
+        .or_else(|| {
+            clips
+                .iter()
+                .filter(|clip| picture(clip))
+                .max_by_key(|clip| {
+                    (
+                        matches!(clip.kind, concat_export::ClipKind::Video),
+                        clip.track,
+                    )
+                })
+        })?;
+    let (media_w, media_h) = (f64::from(clip.media_width?), f64::from(clip.media_height?));
+    // What is left after the clip's own crop is what gets fitted,
+    // the same reading the frame plan makes.
+    let (kept_w, kept_h) = match clip.crop {
+        Some([left, top, right, bottom]) => (
+            (media_w * (1.0 - left - right).max(0.1)).max(2.0),
+            (media_h * (1.0 - top - bottom).max(0.1)).max(2.0),
+        ),
+        None => (media_w, media_h),
+    };
+    let stretch = |value: f64| {
+        if value.is_finite() && value > 0.0 {
+            value
+        } else {
+            1.0
+        }
+    };
+    let ratio = (
+        (kept_w * stretch(clip.stretch_x)).round().max(1.0) as u32,
+        (kept_h * stretch(clip.stretch_y)).round().max(1.0) as u32,
+    );
+    let plain = clip.rotation.abs() < 0.01
+        && clip.animation.is_empty()
+        && clip.scale.is_finite()
+        && clip.scale > 0.0
+        && (clip.overscan - 1.0).abs() < 0.001;
+    if !plain {
+        return Some((ratio, None));
+    }
+    let (frame_w, frame_h) = (f64::from(frame.0), f64::from(frame.1));
+    let fit = (frame_w / kept_w).min(frame_h / kept_h);
+    let drawn_w = kept_w * fit * clip.scale * stretch(clip.stretch_x);
+    let drawn_h = kept_h * fit * clip.scale * stretch(clip.stretch_y);
+    let left = frame_w / 2.0 + clip.offset_x * frame_w - drawn_w / 2.0;
+    let top = frame_h / 2.0 + clip.offset_y * frame_h - drawn_h / 2.0;
+    // Only a rectangle the frame holds whole is cropped to; a clip
+    // spilling past the edges already fills the composite.
+    if left < -2.0
+        || top < -2.0
+        || left + drawn_w > frame_w + 2.0
+        || top + drawn_h > frame_h + 2.0
+        || drawn_w < 16.0
+        || drawn_h < 16.0
+    {
+        return Some((ratio, None));
+    }
+    let x = left.round().clamp(0.0, frame_w - 1.0) as u32;
+    let y = top.round().clamp(0.0, frame_h - 1.0) as u32;
+    let w = (drawn_w.round() as u32).min(frame.0 - x);
+    let h = (drawn_h.round() as u32).min(frame.1 - y);
+    if w >= frame.0 - 2 && h >= frame.1 - 2 {
+        // The clip already is the frame; nothing to cut away.
+        return Some((ratio, None));
+    }
+    Some((ratio, Some((x, y, w, h))))
+}
+
 impl AiCreatePane {
     /// The model, LoRA and checkpoint lists, asked of ComfyUI on a
     /// worker.
@@ -265,9 +367,29 @@ impl AiCreatePane {
             return;
         };
         let (width, height) = studio.output_size();
-        // From this frame, the project's shape governs the video
-        // until a shape button is actually pressed.
-        self.frame_ratio = Some((width, height));
+        // From this frame, the clip's own shape governs the video -
+        // a 9:16 clip in a 16:9 project makes a 9:16 video - until a
+        // shape button is actually pressed. The project's shape is
+        // the fallback when no clip's size is known. The composite
+        // is cropped to the clip's drawn rectangle, so the picture
+        // in the slot is the clip's frame, not the pillarbox.
+        let preferred = studio
+            .sole_selection()
+            .and_then(|id| studio.clip(&id).cloned())
+            .and_then(|item| {
+                let start = doc_view::start_s(&item);
+                doc_view::media_of(studio.doc(), &item).map(|media| (media.path.clone(), start))
+            });
+        let shape = frame_shape(
+            &clips,
+            f64::from(studio.playhead),
+            (width, height),
+            preferred
+                .as_ref()
+                .map(|(path, start)| (path.as_str(), *start)),
+        );
+        self.frame_ratio = Some(shape.map_or((width, height), |(ratio, _)| ratio));
+        let crop = shape.and_then(|(_, crop)| crop);
         let frame = doc_view::sequence(studio.doc()).map(|sequence| sequence.frame.clone());
         let (color_space, canvas) =
             frame.map_or((concat_export::ColorSpace::Sdr, [0, 0, 0, 255]), |f| {
@@ -295,8 +417,15 @@ impl AiCreatePane {
                 let pixels = monitor
                     .frame(clips, &settings, spec)
                     .map_err(|error| format!("{}: {error}", t("ai.frameFailed")))?;
-                let image = image::RgbaImage::from_raw(width, height, pixels)
+                let mut image = image::RgbaImage::from_raw(width, height, pixels)
                     .ok_or_else(|| t("ai.frameFailed"))?;
+                let image = match crop {
+                    Some((x, y, w, h)) => image::GenericImageView::to_image(
+                        &image::imageops::crop(&mut image, x, y, w, h),
+                    ),
+                    None => image,
+                };
+                let (width, height) = (image.width(), image.height());
                 let folder = project_dir.join("ai").join("frames");
                 std::fs::create_dir_all(&folder)
                     .map_err(|error| format!("{}: {error}", t("ai.frameFailed")))?;

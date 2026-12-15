@@ -589,7 +589,7 @@ impl AiCreatePane {
                 .collect(),
             first_frame: self.first_frame.as_ref().map(|slot| slot.path.clone()),
             last_frame: self.last_frame.as_ref().map(|slot| slot.path.clone()),
-            // From a timeline frame, the project's shape governs -
+            // From a timeline frame, the clip's shape governs -
             // in reference mode too, where no slot would otherwise -
             // until a shape button is pressed and this is cleared.
             frame_size: self
@@ -1086,7 +1086,7 @@ impl AiCreatePane {
                     self.image_ratio = index;
                 } else {
                     // A shape button actually pressed: the hand pick
-                    // takes over from the project's shape.
+                    // takes over from the clip's shape.
                     self.frame_ratio = None;
                     self.video_ratio = index;
                 }
@@ -1500,11 +1500,11 @@ impl AiCreatePane {
                     // The mode the slot belongs to, so the picture
                     // is not hidden in the other mode's slots.
                     self.video_frames = slot >= 4;
-                    // Made from a timeline frame: the project's
-                    // shape governs until a shape button is pressed.
-                    if let Some(size) = source.size {
-                        self.frame_ratio = Some(size);
-                    }
+                    // Made from a timeline frame: the clip's shape,
+                    // set when the grab was asked for, governs until
+                    // a shape button is pressed. Not re-set from the
+                    // picture's size here - a shape pressed while the
+                    // grab was in flight is his, and stays.
                     if let Some(held) = self.slot_mut(slot) {
                         *held = Some(source);
                     }
