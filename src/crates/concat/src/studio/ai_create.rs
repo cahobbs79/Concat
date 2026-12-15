@@ -420,9 +420,9 @@ impl AiCreatePane {
                 let mut image = image::RgbaImage::from_raw(width, height, pixels)
                     .ok_or_else(|| t("ai.frameFailed"))?;
                 let image = match crop {
-                    Some((x, y, w, h)) => image::GenericImageView::to_image(
-                        &image::imageops::crop(&mut image, x, y, w, h),
-                    ),
+                    Some((x, y, w, h)) => {
+                        image::imageops::crop(&mut image, x, y, w, h).to_image()
+                    }
                     None => image,
                 };
                 let (width, height) = (image.width(), image.height());
