@@ -172,6 +172,8 @@
   "ai.whenDone": "When done",
   "ai.working": "Working…",
   "ai.writePromptFirst": "Write a prompt first.",
+  "ai.writeLyrics": "Write lyrics for me",
+  "ai.writingLyrics": "Writing lyrics…",
   "beats.bpm": "{0} BPM",
   "beats.cut": "बीट पर विभाजित करें",
   "beats.cutNote": "इस गाने के ऊपर के क्लिप को हर निशान पर विभाजित करता है, एक ही चरण में, जिसे आप अनडू कर सकते हैं।",

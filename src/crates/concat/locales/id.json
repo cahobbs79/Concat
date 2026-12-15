@@ -172,6 +172,8 @@
   "ai.whenDone": "When done",
   "ai.working": "Working…",
   "ai.writePromptFirst": "Write a prompt first.",
+  "ai.writeLyrics": "Write lyrics for me",
+  "ai.writingLyrics": "Writing lyrics…",
   "beats.bpm": "{0} BPM",
   "beats.cut": "Pisahkan di ketukan",
   "beats.cutNote": "Memisahkan klip di atas lagu ini pada setiap tanda, dalam satu langkah yang bisa dibatalkan.",

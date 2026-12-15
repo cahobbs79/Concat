@@ -98,6 +98,8 @@ pub enum AiMsg {
     /// Enhance one prompt box with the local model: 0 video,
     /// 1 image, 2 music description, 3 lyrics.
     Enhance(i32),
+    /// Whole lyrics written from the style, description and seed.
+    WriteLyrics,
     /// A word about the enhance under way, like ComfyUI freeing
     /// the graphics card for it.
     /// The enhance under way is stopped; its box keeps its words.
@@ -1125,6 +1127,7 @@ impl AiCreatePane {
                 self.save_prefs(studio);
             }
             AiMsg::Enhance(box_) => self.enhance(box_),
+            AiMsg::WriteLyrics => self.write_lyrics(),
             AiMsg::EnhanceCancel => {
                 if self.enhancing.is_some() && !self.enhance_stopping {
                     self.enhance_cancel

@@ -2839,6 +2839,9 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         page.on_enhance(on_window!(|state, box_: i32| {
             state.handle(Msg::AiCreate(AiMsg::Enhance(box_)));
         }));
+        page.on_write_lyrics(on_window!(|state| {
+            state.handle(Msg::AiCreate(AiMsg::WriteLyrics));
+        }));
         page.on_enhance_cancel(on_window!(|state| {
             state.handle(Msg::AiCreate(AiMsg::EnhanceCancel));
         }));

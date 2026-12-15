@@ -172,6 +172,8 @@
   "ai.whenDone": "When done",
   "ai.working": "Working…",
   "ai.writePromptFirst": "Write a prompt first.",
+  "ai.writeLyrics": "Write lyrics for me",
+  "ai.writingLyrics": "Writing lyrics…",
   "beats.bpm": "{0} BPM",
   "beats.cut": "Cut on beats",
   "beats.cutNote": "Splits the clips over this song at each mark, in one step you can undo.",

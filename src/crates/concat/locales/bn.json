@@ -172,6 +172,8 @@
   "ai.whenDone": "When done",
   "ai.working": "Working…",
   "ai.writePromptFirst": "Write a prompt first.",
+  "ai.writeLyrics": "Write lyrics for me",
+  "ai.writingLyrics": "Writing lyrics…",
   "beats.bpm": "{0} BPM",
   "beats.cut": "বিটে স্প্লিট করুন",
   "beats.cutNote": "এই গানের ওপরের ক্লিপগুলোকে প্রতিটি চিহ্নে স্প্লিট করে, এক ধাপে, যা আপনি আনডু করতে পারবেন।",

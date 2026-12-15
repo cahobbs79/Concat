@@ -172,6 +172,8 @@
   "ai.whenDone": "When done",
   "ai.working": "Working…",
   "ai.writePromptFirst": "Write a prompt first.",
+  "ai.writeLyrics": "Write lyrics for me",
+  "ai.writingLyrics": "Writing lyrics…",
   "beats.bpm": "{0} BPM",
   "beats.cut": "Podziel na beatach",
   "beats.cutNote": "Dzieli klipy nad tym utworem przy każdym znaczniku, w jednym kroku, który można cofnąć.",

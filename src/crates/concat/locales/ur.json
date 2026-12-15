@@ -172,6 +172,8 @@
   "ai.whenDone": "When done",
   "ai.working": "Working…",
   "ai.writePromptFirst": "Write a prompt first.",
+  "ai.writeLyrics": "Write lyrics for me",
+  "ai.writingLyrics": "Writing lyrics…",
   "beats.bpm": "{0} BPM",
   "beats.cut": "بیٹس پر تقسیم کریں",
   "beats.cutNote": "اس گانے کے اوپر کلپس کو ہر نشان پر تقسیم کرتا ہے، ایک ہی مرحلے میں جسے آپ کالعدم کر سکتے ہیں۔",

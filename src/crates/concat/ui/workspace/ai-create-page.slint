@@ -167,6 +167,8 @@ export global AiCreate {
     /// Enhance one prompt box: 0 video, 1 image, 2 description,
     /// 3 lyrics.
     callback enhance(box-index: int);
+    /// Whole lyrics written from the style, description and seed.
+    callback write-lyrics();
     callback enhance-cancel();
     callback enhance-undo(box-index: int);
     callback enhance-detail-changed(index: int);
@@ -661,6 +663,15 @@ component EnhanceRow inherits HorizontalLayout {
         glyph: Glyph.wand;
         enabled: AiCreate.data.enhancing < 0;
         clicked => { AiCreate.enhance(root.box-index); }
+    }
+    // The lyrics box: whole lyrics written for the person, from
+    // the style, the description, and any artist named in the box.
+    if root.box-index == 3: Button {
+        label: AiCreate.data.enhancing == 3
+            ? I18n.t("ai.writingLyrics") : I18n.t("ai.writeLyrics");
+        glyph: Glyph.wand;
+        enabled: AiCreate.data.enhancing < 0;
+        clicked => { AiCreate.write-lyrics(); }
     }
     if AiCreate.data.enhancing == root.box-index: Button {
         label: AiCreate.data.enhance-stopping

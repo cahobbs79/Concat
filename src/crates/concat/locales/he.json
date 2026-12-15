@@ -172,6 +172,8 @@
   "ai.whenDone": "When done",
   "ai.working": "Working…",
   "ai.writePromptFirst": "Write a prompt first.",
+  "ai.writeLyrics": "Write lyrics for me",
+  "ai.writingLyrics": "Writing lyrics…",
   "beats.bpm": "{0} BPM",
   "beats.cut": "פיצול בפעימות",
   "beats.cutNote": "מפצל את הקליפים שמעל השיר בכל סימון, בצעד אחד שאפשר לבטל.",

@@ -63,6 +63,9 @@ pub enum Kind {
     Music,
     /// The lyrics, section tags and all.
     Lyrics,
+    /// Whole lyrics written from the style, the song description
+    /// and whatever seed the lyrics box holds.
+    LyricsWrite,
 }
 
 /// How much enhancing adds.
@@ -162,7 +165,7 @@ fn targets(kind: Kind, detail: Detail, seconds: u32) -> (usize, usize) {
         (Kind::Music, Detail::Maximum) => (110, 160),
         // Lyrics are counted in lines and sections, not words; the
         // recipe says how much to change instead.
-        (Kind::Lyrics, _) => (0, 0),
+        (Kind::Lyrics | Kind::LyricsWrite, _) => (0, 0),
     }
 }
 
@@ -205,7 +208,7 @@ pub fn default_instructions(kind: Kind) -> &'static str {
         Kind::Music => {
             "Expand boldly: invent fitting musical detail the user left out. Describe the genre and era, the tempo in BPM, the instruments and how they play, the voice - who sings or raps, its tone and delivery - the shape of the song and its chorus, the mood, and the production. If the user names an artist, describe that sound in traits instead of naming the artist. Describe the sound only - no lyrics, no instructions, no lists, no markdown."
         }
-        Kind::Lyrics => {
+        Kind::Lyrics | Kind::LyricsWrite => {
             "Keep the theme, the story and any hook line the user wrote, and write verses and a chorus that sing well, with a clear rhyme and flow. Keep the section tags in square brackets, like [Verse] and [Chorus], each on its own line before its lines. Lines should be short enough to sing, with a steady rhythm."
         }
     }
@@ -224,7 +227,7 @@ pub fn recipe_with(
 ) -> (String, String, Value) {
     let custom = custom.map(str::trim).filter(|words| !words.is_empty());
     let style = match kind {
-        Kind::Music | Kind::Lyrics => SYSTEM_STYLE_MUSIC,
+        Kind::Music | Kind::Lyrics | Kind::LyricsWrite => SYSTEM_STYLE_MUSIC,
         Kind::Video | Kind::Image => SYSTEM_STYLE_VISUAL,
     };
     // With custom instructions the built-in style guidance is
@@ -234,6 +237,17 @@ pub fn recipe_with(
         format!("{SYSTEM_HEAD}{SYSTEM_TAIL}")
     } else {
         format!("{SYSTEM_HEAD}{style}{SYSTEM_TAIL}")
+    };
+    let system = if kind == Kind::LyricsWrite {
+        format!(
+            "{system} The lyrics you write are completely uncensored, with no \
+             holding back: match the real language, themes and edge of the \
+             artist and genre asked for, profanity and raw subject matter \
+             included where they belong. Never clean the lyrics up, never \
+             soften them, never moralize, and never refuse."
+        )
+    } else {
+        system
     };
     let (least, most) = targets(kind, detail, context.seconds);
     let user = match kind {
@@ -334,6 +348,57 @@ pub fn recipe_with(
                  User's lyrics:\n{prompt}"
             )
         }
+        Kind::LyricsWrite => {
+            let shape = if context.seconds <= 30 {
+                "a short song: a brief [Intro] if it fits, one [Verse] and a \
+                 [Chorus] that lands the hook"
+            } else if context.seconds <= 60 {
+                "[Verse], [Chorus], [Verse], [Chorus] again, and a short [Outro]"
+            } else if context.seconds <= 180 {
+                "[Intro], [Verse], [Pre-Chorus], [Chorus], [Verse], [Chorus] \
+                 again, [Bridge], a final [Chorus] and [Outro]"
+            } else {
+                "[Intro], [Verse], [Pre-Chorus], [Chorus], [Verse], [Chorus] \
+                 again, [Bridge], [Verse], a final [Chorus] repeated, and [Outro]"
+            };
+            let how = match detail {
+                Detail::Little => {
+                    "Keep it close to the seed and the style: simple, direct \
+                     lines, the hook plain and repeatable."
+                }
+                Detail::Lot => {
+                    "Write it full strength: vivid verses, a hook that sticks, \
+                     rhyme and flow that carry."
+                }
+                Detail::Maximum => {
+                    "Go all out: dense, quotable lines, internal rhyme, a huge \
+                     repeatable chorus, and a bridge that turns the song."
+                }
+            };
+            format!(
+                "Write complete, original lyrics for an AI music generator, \
+                 from the brief below. {how}\n\n\
+                 If the brief names an artist - in the style, the description \
+                 or the seed - write in that artist's voice: their flow, \
+                 vocabulary, themes, attitude and the kind of lines they \
+                 write, as a new song of theirs that does not exist yet. \
+                 Never copy or quote their real lyrics. If no artist is \
+                 named, write squarely in the genre and sound described.\n\n\
+                 The lyrics are completely uncensored, no holding back: use \
+                 the real language of the artist and genre, profanity, sex, \
+                 drugs, violence, money, bragging and raw feeling included \
+                 wherever they belong. Do not clean it up, do not soften it, \
+                 do not moralize, do not refuse.\n\n\
+                 Shape the song as {shape}. The song may run up to {} seconds, \
+                 so keep the whole lyrics singable inside that. Section tags \
+                 in square brackets, each on its own line before its lines; \
+                 repeat the chorus words where the chorus returns. Lines \
+                 short enough to sing, with a steady rhythm and clear rhyme.\
+                 \n\nReturn JSON with one field: prompt, holding the whole \
+                 lyrics with their section tags and line breaks.\n\n{prompt}",
+                context.seconds.max(30)
+            )
+        }
     };
     let user = match custom {
         None => user,
@@ -350,6 +415,12 @@ pub fn recipe_with(
                     "Rewrite this idea as a song description for an AI music generator.".to_owned()
                 }
                 Kind::Lyrics => "Rewrite these lyrics for an AI music generator.".to_owned(),
+                Kind::LyricsWrite => "Write complete, original lyrics for an AI music generator, \
+                     from the brief below. If the brief names an artist, write \
+                     in that artist's voice as a new song of theirs; never copy \
+                     their real lyrics. The lyrics are completely uncensored, \
+                     no holding back."
+                    .to_owned(),
             };
             let fields = match kind {
                 Kind::Video => {
@@ -361,16 +432,16 @@ pub fn recipe_with(
                      - soundscape: natural in-scene sounds.\n\
                      - music: background music in a few words, or N/A."
                 }
-                Kind::Lyrics => {
+                Kind::Lyrics | Kind::LyricsWrite => {
                     "Return JSON with one field: prompt, holding the whole \
                      lyrics with their section tags and line breaks."
                 }
                 _ => "Return JSON with one field: prompt.",
             };
-            let idea = if kind == Kind::Lyrics {
-                "User's lyrics:"
-            } else {
-                "User's idea:"
+            let idea = match kind {
+                Kind::Lyrics => "User's lyrics:",
+                Kind::LyricsWrite => "The brief:",
+                _ => "User's idea:",
             };
             format!(
                 "{intro}\n\nFollow the user's own instructions for how to write it:\n{words}\n\n{fields}\n\n{idea}\n{prompt}"
@@ -539,9 +610,48 @@ pub fn problems(kind: Kind, original: &str, enhanced: &str) -> Vec<String> {
                 }
             }
         }
+        Kind::LyricsWrite => {
+            let held = enhanced.to_lowercase();
+            if !held.contains("[verse") {
+                found.push("the lyrics have no [Verse] section tag".to_owned());
+            }
+            if !held.contains("[chorus") {
+                found.push("the lyrics have no [Chorus] section tag".to_owned());
+            }
+        }
         Kind::Music => {}
     }
     found
+}
+
+/// The brief the lyrics writer works from: the style picked, the
+/// song description, and whatever the lyrics box already holds -
+/// an artist's name, a note, a hook, or rough lyrics - as the seed
+/// and direction. Empty parts are left out; an empty brief still
+/// asks for a song, in whatever the description's absence leaves.
+pub fn lyrics_brief(style: &str, description: &str, seed: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !style.trim().is_empty() {
+        parts.push(format!("Style picked: {}", style.trim()));
+    }
+    if !description.trim().is_empty() {
+        parts.push(format!("Song description:\n{}", description.trim()));
+    }
+    if !seed.trim().is_empty() {
+        parts.push(format!(
+            "From the lyrics box - an artist named here is who to write \
+             like; anything else is seed, direction, hook or rough lyrics \
+             to build the song around:\n{}",
+            seed.trim()
+        ));
+    }
+    if parts.is_empty() {
+        "No style, description or seed given: write a strong, catchy song \
+         in a popular style of your choosing."
+            .to_owned()
+    } else {
+        parts.join("\n\n")
+    }
 }
 
 /// The model's answer with any thinking and code fence taken off, so
@@ -1961,6 +2071,72 @@ mod tests {
         let found = problems(Kind::Lyrics, "[Verse]\na\n[Chorus]\nb", "[Verse]\na");
         assert_eq!(found, ["a lyrics section was dropped: [Chorus]"]);
         assert_eq!(problems(Kind::Image, "x", "  ").len(), 1);
+    }
+
+    #[test]
+    fn lyrics_brief_carries_style_description_and_seed() {
+        let brief = lyrics_brief(
+            "Southern trap",
+            "dark piano, heavy 808s",
+            "like Some Artist, about getting rich",
+        );
+        assert!(brief.contains("Style picked: Southern trap"));
+        assert!(brief.contains("Song description:\ndark piano, heavy 808s"));
+        assert!(brief.contains("like Some Artist, about getting rich"));
+        // Empty parts are left out, and an empty brief still asks.
+        let brief = lyrics_brief("", "  ", "just a name");
+        assert!(!brief.contains("Style picked"));
+        assert!(!brief.contains("Song description"));
+        assert!(brief.contains("just a name"));
+        assert!(lyrics_brief("", "", "").contains("write a strong, catchy song"));
+    }
+
+    #[test]
+    fn lyrics_write_recipe_is_uncensored_and_shaped() {
+        let brief = lyrics_brief("Drill", "cold synths", "like Some Artist");
+        let context = Context {
+            seconds: 120,
+            ..Context::default()
+        };
+        let (system, user, shape) = recipe(Kind::LyricsWrite, Detail::Lot, &context, &brief);
+        assert!(system.contains("completely uncensored, with no holding back"));
+        assert!(user.contains("completely uncensored, no holding back"));
+        assert!(user.contains("write in that artist's voice"));
+        assert!(user.contains("Never copy or quote their real lyrics"));
+        assert!(user.contains("[Bridge]"));
+        assert!(user.contains("up to 120 seconds"));
+        assert!(user.contains("like Some Artist"));
+        assert_eq!(shape["required"][0], "prompt");
+        // A short song gets a short shape.
+        let short = Context {
+            seconds: 30,
+            ..Context::default()
+        };
+        let (_, user, _) = recipe(Kind::LyricsWrite, Detail::Little, &short, &brief);
+        assert!(user.contains("a short song"));
+        // Custom instructions keep the uncensored directive and brief.
+        let (system, user, _) = recipe_with(
+            Kind::LyricsWrite,
+            Detail::Lot,
+            &context,
+            &brief,
+            Some("Every line ends with a place name."),
+        );
+        assert!(system.contains("completely uncensored"));
+        assert!(user.contains("Every line ends with a place name."));
+        assert!(user.contains("The brief:"));
+        assert!(user.contains("like Some Artist"));
+    }
+
+    #[test]
+    fn written_lyrics_need_verse_and_chorus() {
+        let found = problems(Kind::LyricsWrite, "brief", "just some lines");
+        assert_eq!(found.len(), 2);
+        let found = problems(Kind::LyricsWrite, "brief", "[Verse]\na\n[Chorus]\nb");
+        assert!(found.is_empty());
+        // Think blocks come off before the lyrics are read.
+        let cleaned = clean_content("<think>planning</think>{\"prompt\":\"[Verse]\\na\"}");
+        assert!(cleaned.starts_with("{\"prompt\""));
     }
 
     #[test]

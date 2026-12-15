@@ -172,6 +172,8 @@
   "ai.whenDone": "When done",
   "ai.working": "Working…",
   "ai.writePromptFirst": "Write a prompt first.",
+  "ai.writeLyrics": "Write lyrics for me",
+  "ai.writingLyrics": "Writing lyrics…",
   "beats.bpm": "{0} BPM",
   "beats.cut": "برش روی ضرب‌ها",
   "beats.cutNote": "کلیپ‌های روی این آهنگ را در هر نشانه برش می‌دهد، در یک مرحله که می‌توانید واگرد کنید.",

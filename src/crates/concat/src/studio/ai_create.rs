@@ -153,8 +153,48 @@ impl AiCreatePane {
             3 => concat_host::prompt_enhance::Kind::Lyrics,
             _ => concat_host::prompt_enhance::Kind::Video,
         };
+        let seconds = comfy::DURATIONS[self.video_seconds.min(5)];
+        self.start_enhance(box_, kind, prompt, seconds, t("ai.enhancing"));
+    }
+
+    /// Whole lyrics written by the enhancer from the style picked,
+    /// the song description, and whatever the lyrics box holds -
+    /// an artist named there is who to write like. Lands in the
+    /// lyrics box like an enhance, Undo and Cancel the same.
+    pub fn write_lyrics(&mut self) {
+        if self.enhancing.is_some() {
+            self.message = t("ai.enhanceBusy");
+            self.message_error = true;
+            return;
+        }
+        let brief = concat_host::prompt_enhance::lyrics_brief(
+            &self.music_style,
+            &self.music_description,
+            &self.music_lyrics,
+        );
+        let seconds = comfy::MUSIC_DURATIONS[self.music_seconds.min(6)];
+        self.start_enhance(
+            3,
+            concat_host::prompt_enhance::Kind::LyricsWrite,
+            brief,
+            seconds,
+            t("ai.writingLyrics"),
+        );
+    }
+
+    /// One enhance - or the lyrics writing, which rides the same
+    /// road - on a worker: ComfyUI frees the card if it is tight,
+    /// the model wakes, the answer lands in the box.
+    fn start_enhance(
+        &mut self,
+        box_: i32,
+        kind: concat_host::prompt_enhance::Kind,
+        prompt: String,
+        seconds: u32,
+        message: String,
+    ) {
         let context = concat_host::prompt_enhance::Context {
-            seconds: comfy::DURATIONS[self.video_seconds.min(5)],
+            seconds,
             frames: self.video_frames,
             references: self.references.iter().flatten().count(),
             has_first: self.first_frame.is_some(),
@@ -194,7 +234,7 @@ impl AiCreatePane {
         let seq = self.enhance_seq;
         self.enhance_cancel.store(false, Ordering::Relaxed);
         let cancel = std::sync::Arc::clone(&self.enhance_cancel);
-        self.message = t("ai.enhancing");
+        self.message = message;
         self.message_error = false;
         spawn(
             move || {
