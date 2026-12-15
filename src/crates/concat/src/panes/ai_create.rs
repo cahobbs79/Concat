@@ -24,7 +24,7 @@ use concat_host::media::MediaSummary;
 
 use crate::doc_view;
 use crate::i18n::t;
-use crate::prefs::AiLoraPrefs;
+use crate::prefs::{AiInstructionSetPrefs, AiLoraPrefs};
 use crate::studio::Studio;
 use crate::ui::{AiCreateData, AiLoraData, AiSlotData};
 
@@ -118,6 +118,20 @@ pub enum AiMsg {
     /// Take the hand-picked model off the server's list; the
     /// file itself is never deleted.
     EnhanceRemoveModel,
+    /// The instruction set a section enhances with, by name;
+    /// empty is the built-in Default.
+    InstructionPicked(i32, String),
+    /// Open the instruction editor for a section, on its pick.
+    InstructionEdit(i32),
+    /// A fresh set, started from the Default words.
+    InstructionNew(i32),
+    /// A copy of the section's pick, to make one's own.
+    InstructionCopy(i32),
+    InstructionDraftName(String),
+    InstructionDraftText(String),
+    InstructionSave,
+    InstructionDelete,
+    InstructionClose,
     EnhanceRemoved(Box<Result<String, String>>),
     EnhanceAddressEdited(String),
     EnhanceModelPicked(String),
@@ -149,6 +163,19 @@ pub enum AiMsg {
     Cancel,
     Progress(Progress),
     Finished(Box<Result<Vec<(Made, Result<MediaSummary, String>)>, Halt>>),
+}
+
+/// The instruction editor while it is up: which section, the
+/// draft name and words, and the set it came from (`None` is a
+/// new set, or the Default being saved as one's own).
+#[derive(Clone, Debug)]
+pub struct InstructionEditor {
+    pub section: usize,
+    pub name: String,
+    pub text: String,
+    pub original: Option<String>,
+    /// The draft came from Default, which itself never changes.
+    pub from_default: bool,
 }
 
 /// The AI Create page's state.
@@ -224,6 +251,16 @@ pub struct AiCreatePane {
     /// words can be put back: 0 video, 1 image, 2 description,
     /// 3 lyrics.
     pub prompt_before: [Option<String>; 4],
+    /// The person's own instruction sets, and each section's pick
+    /// by name (empty is Default).
+    pub instruction_sets: Vec<AiInstructionSetPrefs>,
+    pub instruction_picks: [String; 4],
+    pub instruction_editor: Option<InstructionEditor>,
+    /// Slot thumbnails by file, kept so the page does not decode
+    /// a picture again on every draw. The stamp is the file's
+    /// length and modified time; a changed file misses.
+    pub slot_thumbs:
+        std::cell::RefCell<std::collections::HashMap<PathBuf, (u64, i64, Option<slint::Image>)>>,
     pub placement: usize,
     pub seed_random: bool,
     pub seed_text: String,
@@ -334,6 +371,10 @@ impl AiCreatePane {
             enhance_stopping: false,
             enhance_seq: 0,
             prompt_before: [None, None, None, None],
+            instruction_sets: prefs.enhance_instruction_sets.clone(),
+            instruction_picks: prefs.enhance_instruction_picks.clone(),
+            instruction_editor: None,
+            slot_thumbs: std::cell::RefCell::new(std::collections::HashMap::new()),
             placement: if prefs.placement >= 3 {
                 0
             } else {
@@ -422,6 +463,8 @@ impl AiCreatePane {
             enhance_look: self.enhance_look,
             upscale_megapixels: self.upscale_mp,
             placement: self.placement,
+            enhance_instruction_sets: self.instruction_sets.clone(),
+            enhance_instruction_picks: self.instruction_picks.clone(),
         };
         studio.prefs.save(&studio.host.dirs);
     }
@@ -668,6 +711,32 @@ impl AiCreatePane {
             enhance_undo_image: self.prompt_before[1].is_some(),
             enhance_undo_music: self.prompt_before[2].is_some(),
             enhance_undo_lyrics: self.prompt_before[3].is_some(),
+            instruction_pick_video: self.instruction_picks[0].as_str().into(),
+            instruction_pick_image: self.instruction_picks[1].as_str().into(),
+            instruction_pick_music: self.instruction_picks[2].as_str().into(),
+            instruction_pick_lyrics: self.instruction_picks[3].as_str().into(),
+            instruction_editing: self.instruction_editor.is_some(),
+            instruction_edit_section: self
+                .instruction_editor
+                .as_ref()
+                .map(|editor| editor.section as i32)
+                .unwrap_or(-1),
+            instruction_edit_name: self
+                .instruction_editor
+                .as_ref()
+                .map(|editor| editor.name.as_str())
+                .unwrap_or_default()
+                .into(),
+            instruction_edit_text: self
+                .instruction_editor
+                .as_ref()
+                .map(|editor| editor.text.as_str())
+                .unwrap_or_default()
+                .into(),
+            instruction_edit_default: self
+                .instruction_editor
+                .as_ref()
+                .is_some_and(|editor| editor.from_default),
             placement: self.placement as i32,
             seed_random: self.seed_random,
             seed: self.seed_text.as_str().into(),
@@ -710,7 +779,7 @@ impl AiCreatePane {
             .collect()
     }
 
-    pub fn slot_data(slot: &Option<AiSource>) -> AiSlotData {
+    pub fn slot_data(&self, slot: &Option<AiSource>) -> AiSlotData {
         AiSlotData {
             name: slot
                 .as_ref()
@@ -718,7 +787,124 @@ impl AiCreatePane {
                 .unwrap_or_default()
                 .into(),
             filled: slot.is_some(),
+            thumbnail: slot
+                .as_ref()
+                .and_then(|source| self.slot_thumbnail(&source.path))
+                .unwrap_or_default(),
         }
+    }
+
+    /// A slot picture small, for the slot to show what is in it.
+    /// Decoded once per file as it stands and kept; a file that
+    /// is gone or will not read is no picture, and the slot shows
+    /// its name on a plain ground instead.
+    fn slot_thumbnail(&self, path: &std::path::Path) -> Option<slint::Image> {
+        let meta = std::fs::metadata(path).ok()?;
+        let stamp = (
+            meta.len(),
+            meta.modified()
+                .ok()
+                .and_then(|when| when.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|since| since.as_secs() as i64)
+                .unwrap_or_default(),
+        );
+        if let Some((len, when, held)) = self.slot_thumbs.borrow().get(path) {
+            if (*len, *when) == stamp {
+                return held.clone();
+            }
+        }
+        let made = image::open(path).ok().map(|picture| {
+            let small = picture.thumbnail(192, 192).to_rgba8();
+            let (width, height) = (small.width(), small.height());
+            let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                small.as_raw(),
+                width,
+                height,
+            );
+            slint::Image::from_rgba8(buffer)
+        });
+        self.slot_thumbs
+            .borrow_mut()
+            .insert(path.to_path_buf(), (stamp.0, stamp.1, made.clone()));
+        made
+    }
+
+    /// The instruction words a section enhances with, when its
+    /// pick is a set of the person's own with words for it.
+    pub fn instruction_words(&self, section: usize) -> Option<String> {
+        let pick = self.instruction_picks.get(section)?;
+        if pick.is_empty() {
+            return None;
+        }
+        let words = self
+            .instruction_sets
+            .iter()
+            .find(|set| &set.name == pick)?
+            .text(section)
+            .trim()
+            .to_owned();
+        if words.is_empty() { None } else { Some(words) }
+    }
+
+    /// A set name nothing else is using, from the one asked for.
+    fn free_instruction_name(&self, wanted: &str) -> String {
+        let taken = |name: &str| {
+            name.eq_ignore_ascii_case("default")
+                || self
+                    .instruction_sets
+                    .iter()
+                    .any(|set| set.name.eq_ignore_ascii_case(name))
+        };
+        if !taken(wanted) {
+            return wanted.to_owned();
+        }
+        for count in 2..100 {
+            let name = format!("{wanted} {count}");
+            if !taken(&name) {
+                return name;
+            }
+        }
+        wanted.to_owned()
+    }
+
+    /// The editor opened on a section's pick, or on fresh words.
+    fn open_instruction_editor(&mut self, section: usize, fresh: Option<&str>) {
+        let section = section.min(3);
+        let kind = match section {
+            1 => concat_host::prompt_enhance::Kind::Image,
+            2 => concat_host::prompt_enhance::Kind::Music,
+            3 => concat_host::prompt_enhance::Kind::Lyrics,
+            _ => concat_host::prompt_enhance::Kind::Video,
+        };
+        let pick = self.instruction_picks[section].clone();
+        let held = self
+            .instruction_sets
+            .iter()
+            .find(|set| set.name == pick)
+            .cloned();
+        self.instruction_editor = Some(match (fresh, held) {
+            (Some(name), _) => InstructionEditor {
+                section,
+                name: self.free_instruction_name(name),
+                text: concat_host::prompt_enhance::default_instructions(kind).to_owned(),
+                original: None,
+                from_default: true,
+            },
+            (None, Some(set)) => InstructionEditor {
+                section,
+                name: set.name.clone(),
+                text: set.text(section).to_owned(),
+                original: Some(set.name.clone()),
+                from_default: false,
+            },
+            (None, None) => InstructionEditor {
+                section,
+                name: "Default".to_owned(),
+                text: concat_host::prompt_enhance::default_instructions(kind).to_owned(),
+                original: None,
+                from_default: true,
+            },
+        });
     }
 
     /// Applies one message. The studio is the rest of the window; while
@@ -1022,6 +1208,138 @@ impl AiCreatePane {
                 self.enhance_look = look;
                 self.save_prefs(studio);
             }
+            AiMsg::InstructionPicked(box_, name) => {
+                let at = box_.clamp(0, 3) as usize;
+                // A name no set has is Default again, never a
+                // pick pointing at nothing.
+                self.instruction_picks[at] =
+                    if self.instruction_sets.iter().any(|set| set.name == name) {
+                        name
+                    } else {
+                        String::new()
+                    };
+                self.save_prefs(studio);
+            }
+            AiMsg::InstructionEdit(box_) => {
+                self.open_instruction_editor(box_.clamp(0, 3) as usize, None)
+            }
+            AiMsg::InstructionNew(box_) => {
+                self.open_instruction_editor(box_.clamp(0, 3) as usize, Some("My instructions"))
+            }
+            AiMsg::InstructionCopy(box_) => {
+                let at = box_.clamp(0, 3) as usize;
+                let base = if self.instruction_picks[at].is_empty() {
+                    "Default copy".to_owned()
+                } else {
+                    format!("{} copy", self.instruction_picks[at])
+                };
+                self.open_instruction_editor(at, Some(&base));
+                // A copy carries the pick's words, not Default's.
+                if let Some(words) = self.instruction_words(at) {
+                    if let Some(editor) = &mut self.instruction_editor {
+                        editor.text = words;
+                    }
+                }
+            }
+            AiMsg::InstructionDraftName(name) => {
+                if let Some(editor) = &mut self.instruction_editor {
+                    editor.name = name;
+                }
+            }
+            AiMsg::InstructionDraftText(text) => {
+                if let Some(editor) = &mut self.instruction_editor {
+                    editor.text = text;
+                }
+            }
+            AiMsg::InstructionSave => {
+                if let Some(editor) = self.instruction_editor.clone() {
+                    // Saving Default as one's own without renaming
+                    // it still lands somewhere sensible.
+                    let name = if editor.from_default
+                        && editor.name.trim().eq_ignore_ascii_case("default")
+                    {
+                        self.free_instruction_name("My instructions")
+                    } else {
+                        editor.name.trim().to_owned()
+                    };
+                    let clash = name.eq_ignore_ascii_case("default")
+                        || self.instruction_sets.iter().any(|set| {
+                            set.name.eq_ignore_ascii_case(&name)
+                                && Some(&set.name) != editor.original.as_ref()
+                        });
+                    if name.is_empty() || clash {
+                        self.message = t("ai.instructionNameTaken");
+                        self.message_error = true;
+                    } else {
+                        let mut set = editor
+                            .original
+                            .as_ref()
+                            .and_then(|held| {
+                                self.instruction_sets
+                                    .iter()
+                                    .find(|set| &set.name == held)
+                                    .cloned()
+                            })
+                            .unwrap_or_else(|| AiInstructionSetPrefs {
+                                name: name.clone(),
+                                video: concat_host::prompt_enhance::default_instructions(
+                                    concat_host::prompt_enhance::Kind::Video,
+                                )
+                                .to_owned(),
+                                image: concat_host::prompt_enhance::default_instructions(
+                                    concat_host::prompt_enhance::Kind::Image,
+                                )
+                                .to_owned(),
+                                music: concat_host::prompt_enhance::default_instructions(
+                                    concat_host::prompt_enhance::Kind::Music,
+                                )
+                                .to_owned(),
+                                lyrics: concat_host::prompt_enhance::default_instructions(
+                                    concat_host::prompt_enhance::Kind::Lyrics,
+                                )
+                                .to_owned(),
+                            });
+                        let old_name = set.name.clone();
+                        set.name = name.clone();
+                        set.set_text(editor.section, editor.text.clone());
+                        match self
+                            .instruction_sets
+                            .iter_mut()
+                            .find(|held| held.name == old_name)
+                        {
+                            Some(held) => *held = set,
+                            None => self.instruction_sets.push(set),
+                        }
+                        // A rename carries every section's pick.
+                        for pick in &mut self.instruction_picks {
+                            if *pick == old_name {
+                                *pick = name.clone();
+                            }
+                        }
+                        self.instruction_picks[editor.section] = name;
+                        self.instruction_editor = None;
+                        self.message = t("ai.instructionSaved");
+                        self.message_error = false;
+                        self.save_prefs(studio);
+                    }
+                }
+            }
+            AiMsg::InstructionDelete => {
+                if let Some(editor) = self.instruction_editor.take() {
+                    if let Some(name) = editor.original {
+                        self.instruction_sets.retain(|set| set.name != name);
+                        for pick in &mut self.instruction_picks {
+                            if *pick == name {
+                                *pick = String::new();
+                            }
+                        }
+                        self.message = t("ai.instructionDeleted");
+                        self.message_error = false;
+                        self.save_prefs(studio);
+                    }
+                }
+            }
+            AiMsg::InstructionClose => self.instruction_editor = None,
             AiMsg::EnhancePickFile => self.pick_enhance_model(),
             AiMsg::EnhancePicked(result) => {
                 self.enhance_picking = false;
@@ -1145,7 +1463,14 @@ impl AiCreatePane {
                 let id = payload.strip_prefix("media:").unwrap_or_default();
                 let found = doc_view::bin(studio.doc())
                     .find(|(held, _)| held.to_string() == id)
-                    .map(|(_, item)| (item.kind.clone(), item.name.clone(), item.path.clone(), item.size));
+                    .map(|(_, item)| {
+                        (
+                            item.kind.clone(),
+                            item.name.clone(),
+                            item.path.clone(),
+                            item.size,
+                        )
+                    });
                 match found {
                     Some((MediaKind::Image, name, path, size)) => {
                         self.frame_ratio = None;

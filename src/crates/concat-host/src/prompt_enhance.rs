@@ -188,11 +188,53 @@ pub fn recipe(
     context: &Context,
     prompt: &str,
 ) -> (String, String, Value) {
+    recipe_with(kind, detail, context, prompt, None)
+}
+
+/// The built-in guidance for one section, as words a person can
+/// read, copy and make their own. The Default instruction set
+/// shows these; enhancing with Default uses the recipe itself.
+pub fn default_instructions(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Video => {
+            "Expand boldly: invent fitting visual detail the user left out \u{2014} appearance, clothing fabric and fit, expression, pose and movement, setting details, light quality, direction and color, camera framing and movement, mood \u{2014} while never changing what the user specified. Tell the shot beat by beat, with a feel for the timing: who does what, how their face and expression change, how their body moves, how clothing and hair move, the camera move and how the framing changes, the light and the shadows, what is happening in the background, and the textures of what is seen."
+        }
+        Kind::Image => {
+            "Expand boldly: invent fitting visual detail the user left out. Write ONE rich descriptive paragraph: the subject's appearance and expression, what they are doing and their pose, the outfit \u{2014} its fabric and how it fits \u{2014} the setting in the foreground and the background, the light: its direction, color and the shadows it makes, the camera angle and lens feel, the color palette, the mood, and fine detail like skin, hair and reflections. Describe the picture only \u{2014} no instructions, no lists, no tags, no markdown."
+        }
+        Kind::Music => {
+            "Expand boldly: invent fitting musical detail the user left out. Describe the genre and era, the tempo in BPM, the instruments and how they play, the voice - who sings or raps, its tone and delivery - the shape of the song and its chorus, the mood, and the production. If the user names an artist, describe that sound in traits instead of naming the artist. Describe the sound only - no lyrics, no instructions, no lists, no markdown."
+        }
+        Kind::Lyrics => {
+            "Keep the theme, the story and any hook line the user wrote, and write verses and a chorus that sing well, with a clear rhyme and flow. Keep the section tags in square brackets, like [Verse] and [Chorus], each on its own line before its lines. Lines should be short enough to sing, with a steady rhythm."
+        }
+    }
+}
+
+/// [`recipe`], with the person's own instructions for the section
+/// in place of the built-in guidance. The guardrails, the answer's
+/// shape and the format protection never change: custom words
+/// replace how it is written, never what must be kept exact.
+pub fn recipe_with(
+    kind: Kind,
+    detail: Detail,
+    context: &Context,
+    prompt: &str,
+    custom: Option<&str>,
+) -> (String, String, Value) {
+    let custom = custom.map(str::trim).filter(|words| !words.is_empty());
     let style = match kind {
         Kind::Music | Kind::Lyrics => SYSTEM_STYLE_MUSIC,
         Kind::Video | Kind::Image => SYSTEM_STYLE_VISUAL,
     };
-    let system = format!("{SYSTEM_HEAD}{style}{SYSTEM_TAIL}");
+    // With custom instructions the built-in style guidance is
+    // dropped, the way the platform page does it; the guardrails
+    // in the head always stay.
+    let system = if custom.is_some() {
+        format!("{SYSTEM_HEAD}{SYSTEM_TAIL}")
+    } else {
+        format!("{SYSTEM_HEAD}{style}{SYSTEM_TAIL}")
+    };
     let (least, most) = targets(kind, detail, context.seconds);
     let user = match kind {
         Kind::Video => {
@@ -290,6 +332,48 @@ pub fn recipe(
                  Return JSON with one field: prompt, holding the whole lyrics with \
                  their section tags and line breaks.\n\n\
                  User's lyrics:\n{prompt}"
+            )
+        }
+    };
+    let user = match custom {
+        None => user,
+        Some(words) => {
+            let intro = match kind {
+                Kind::Video => format!(
+                    "Rewrite this idea for a {}-second AI video.",
+                    context.seconds.max(1)
+                ),
+                Kind::Image => {
+                    "Rewrite this idea as a prompt for an AI image generator.".to_owned()
+                }
+                Kind::Music => {
+                    "Rewrite this idea as a song description for an AI music generator.".to_owned()
+                }
+                Kind::Lyrics => "Rewrite these lyrics for an AI music generator.".to_owned(),
+            };
+            let fields = match kind {
+                Kind::Video => {
+                    "Return JSON with these fields:\n\
+                     - summary: one or two plain sentences saying what happens.\n\
+                     - detailed_description: the full shot-by-shot description. Keep \
+                     the user's dialogue word for word, in the form \
+                     (S1) <d>[English] \"...\"</d>.\n\
+                     - soundscape: natural in-scene sounds.\n\
+                     - music: background music in a few words, or N/A."
+                }
+                Kind::Lyrics => {
+                    "Return JSON with one field: prompt, holding the whole \
+                     lyrics with their section tags and line breaks."
+                }
+                _ => "Return JSON with one field: prompt.",
+            };
+            let idea = if kind == Kind::Lyrics {
+                "User's lyrics:"
+            } else {
+                "User's idea:"
+            };
+            format!(
+                "{intro}\n\nFollow the user's own instructions for how to write it:\n{words}\n\n{fields}\n\n{idea}\n{prompt}"
             )
         }
     };
@@ -748,10 +832,7 @@ pub fn parse_app_status(body: &Value) -> Option<AppStatus> {
                 .get("present")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            manual: info
-                .get("manual")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            manual: info.get("manual").and_then(Value::as_bool).unwrap_or(false),
             vision_present: info
                 .get("vision_present")
                 .and_then(Value::as_bool)
@@ -854,8 +935,7 @@ pub struct Picture {
 /// Base64, the plain alphabet with padding, for a picture going
 /// into an ask. Written here rather than pulled in for one use.
 pub fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let held = [
@@ -1032,7 +1112,10 @@ pub fn parse_pick(body: &Value) -> Result<Option<(String, String)>, String> {
             .to_owned();
         return Ok(Some((id.to_owned(), note)));
     }
-    let words = body.get("error").and_then(Value::as_str).unwrap_or_default();
+    let words = body
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     Err(if words.is_empty() {
         "That model could not be added.".to_owned()
     } else {
@@ -1514,16 +1597,14 @@ impl Client {
             ) {
                 Ok(_) => {
                     return Ok(
-                        "Model taken off the list. The file itself was not deleted."
-                            .to_owned(),
+                        "Model taken off the list. The file itself was not deleted.".to_owned()
                     );
                 }
                 Err(failure) => last = self.answered_or_not(*failure),
             }
         }
         Err(if last.is_empty() {
-            "Start your master platform server first, then remove the model."
-                .to_owned()
+            "Start your master platform server first, then remove the model.".to_owned()
         } else {
             last
         })
@@ -1549,6 +1630,7 @@ impl Client {
             context,
             prompt,
             pictures,
+            None,
             note,
             &AtomicBool::new(false),
         )
@@ -1568,6 +1650,7 @@ impl Client {
         context: &Context,
         prompt: &str,
         pictures: &[Picture],
+        instructions: Option<&str>,
         cancel: &Arc<AtomicBool>,
         note: &dyn Fn(Note),
     ) -> Result<String, String> {
@@ -1583,6 +1666,7 @@ impl Client {
         let context = *context;
         let prompt = prompt.to_owned();
         let pictures = pictures.to_vec();
+        let instructions = instructions.map(str::to_owned);
         let flag = Arc::clone(cancel);
         std::thread::spawn(move || {
             let notes = send.clone();
@@ -1592,6 +1676,7 @@ impl Client {
                 &context,
                 &prompt,
                 &pictures,
+                instructions.as_deref(),
                 &|note| {
                     let _ = notes.send(Word::Note(note));
                 },
@@ -1622,6 +1707,7 @@ impl Client {
         context: &Context,
         prompt: &str,
         pictures: &[Picture],
+        instructions: Option<&str>,
         note: &dyn Fn(Note),
         cancel: &AtomicBool,
     ) -> Result<String, String> {
@@ -1683,7 +1769,7 @@ impl Client {
             }
             (llama_base(app, status.llama_port), String::new())
         };
-        let (system, user, shape) = recipe(kind, detail, context, prompt);
+        let (system, user, shape) = recipe_with(kind, detail, context, prompt, instructions);
         let user = if pictures.is_empty() {
             user
         } else {
@@ -1802,6 +1888,35 @@ mod tests {
             "[Verse]\nhello",
         );
         assert!(user.contains("[Verse] and [Chorus]"));
+    }
+
+    #[test]
+    fn custom_instructions_replace_guidance_not_guardrails() {
+        let (system, user, shape) = recipe_with(
+            Kind::Video,
+            Detail::Lot,
+            &video_context(),
+            "a cat <Picture 1> says <d>[English] \"hi\"</d>",
+            Some("Write it like a noir film. Short sentences."),
+        );
+        // Guardrails and format stay; built-in style guidance goes.
+        assert!(system.contains("keep every tag like <Subject 1>"));
+        assert!(!system.contains("Expand boldly"));
+        assert!(user.contains("Follow the user's own instructions"));
+        assert!(user.contains("Write it like a noir film."));
+        assert!(user.contains("detailed_description"));
+        assert!(user.contains("a cat <Picture 1>"));
+        assert_eq!(shape["required"][1], "detailed_description");
+        // Empty custom words are the built-in recipe.
+        let (_, plain, _) = recipe_with(
+            Kind::Image,
+            Detail::Lot,
+            &Context::default(),
+            "a house",
+            Some("  "),
+        );
+        assert!(plain.contains("ONE rich descriptive paragraph"));
+        assert!(!default_instructions(Kind::Lyrics).is_empty());
     }
 
     #[test]
@@ -2014,6 +2129,7 @@ mod tests {
             &Context::default(),
             "a cat",
             &[],
+            None,
             &cancel,
             &|_| {},
         );
@@ -2090,10 +2206,7 @@ mod tests {
         let parts = content.as_array().expect("parts");
         assert_eq!(parts.len(), 5);
         assert_eq!(parts[0]["text"], "Picture 1:");
-        assert_eq!(
-            parts[1]["image_url"]["url"],
-            "data:image/jpeg;base64,AAAA"
-        );
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/jpeg;base64,AAAA");
         assert_eq!(parts[2]["text"], "Picture 2:");
         assert_eq!(parts[4]["text"], "the words");
         assert_eq!(user_content("the words", &[]), json!("the words"));
@@ -2132,7 +2245,10 @@ mod tests {
         .expect("picked");
         assert_eq!(
             picked,
-            Some(("manual-abc".to_owned(), "Vision file found beside it.".to_owned()))
+            Some((
+                "manual-abc".to_owned(),
+                "Vision file found beside it.".to_owned()
+            ))
         );
         assert_eq!(
             parse_pick(&json!({ "ok": false, "cancelled": true })).expect("closed"),

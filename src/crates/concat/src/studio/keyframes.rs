@@ -2087,8 +2087,8 @@ impl Studio {
             use crate::panes::ai_create::AiCreatePane;
             let page = app.global::<crate::ui::AiCreate>();
             page.set_data(self.ai.data());
-            page.set_first_frame(AiCreatePane::slot_data(&self.ai.first_frame));
-            page.set_last_frame(AiCreatePane::slot_data(&self.ai.last_frame));
+            page.set_first_frame(self.ai.slot_data(&self.ai.first_frame));
+            page.set_last_frame(self.ai.slot_data(&self.ai.last_frame));
             sync(
                 &models.ai_matches,
                 self.ai
@@ -2110,7 +2110,15 @@ impl Studio {
                 self.ai
                     .references
                     .iter()
-                    .map(AiCreatePane::slot_data)
+                    .map(|slot| self.ai.slot_data(slot))
+                    .collect(),
+            );
+            sync(
+                &models.ai_instruction_sets,
+                self.ai
+                    .instruction_sets
+                    .iter()
+                    .map(|set| SharedString::from(set.name.as_str()))
                     .collect(),
             );
             sync(

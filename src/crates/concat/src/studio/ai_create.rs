@@ -82,6 +82,9 @@ impl AiCreatePane {
         }
         let address = self.enhance_address.clone();
         let model = self.enhance_model.clone();
+        // The section's own instruction set, when one is picked;
+        // Default is the built-in recipe, passed as nothing.
+        let instructions = self.instruction_words(box_.clamp(0, 3) as usize);
         let comfy_address = self.address.clone();
         self.enhancing = Some(box_);
         self.enhance_stopping = false;
@@ -130,6 +133,7 @@ impl AiCreatePane {
                     &context,
                     &prompt,
                     &pictures,
+                    instructions.as_deref(),
                     &cancel,
                     &|note| {
                         let words = match note {

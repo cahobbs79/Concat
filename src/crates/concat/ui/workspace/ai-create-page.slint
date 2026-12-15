@@ -27,6 +27,9 @@ export struct AiLoraData {
 export struct AiSlotData {
     name: string,
     filled: bool,
+    /// The picture itself, small; width 0 when there is none to
+    /// show, and the name stands on a plain ground.
+    thumbnail: image,
 }
 
 /// The whole page as Rust tells it.
@@ -92,6 +95,17 @@ export struct AiCreateData {
     enhance-undo-image: bool,
     enhance-undo-music: bool,
     enhance-undo-lyrics: bool,
+    /// Each section's instruction set by name; empty is Default.
+    instruction-pick-video: string,
+    instruction-pick-image: string,
+    instruction-pick-music: string,
+    instruction-pick-lyrics: string,
+    /// The instruction editor, while it is up.
+    instruction-editing: bool,
+    instruction-edit-section: int,
+    instruction-edit-name: string,
+    instruction-edit-text: string,
+    instruction-edit-default: bool,
     placement: int,
     seed-random: bool,
     seed: string,
@@ -125,6 +139,8 @@ export global AiCreate {
     /// The bin's pictures and videos, by name, for the slot pickers.
     in property <[string]> bin-images;
     in property <[string]> bin-videos;
+    /// The person's instruction sets, by name.
+    in property <[string]> instruction-sets;
 
     callback tab-changed(tab: int);
     callback shown();
@@ -160,6 +176,15 @@ export global AiCreate {
     callback enhance-look-changed(look: bool);
     callback enhance-pick-file();
     callback enhance-remove-model();
+    callback instruction-picked(box-index: int, name: string);
+    callback instruction-edit(box-index: int);
+    callback instruction-new(box-index: int);
+    callback instruction-copy(box-index: int);
+    callback instruction-draft-name(name: string);
+    callback instruction-draft-text(text: string);
+    callback instruction-save();
+    callback instruction-delete();
+    callback instruction-close();
     callback steps-changed(index: int);
     callback placement-changed(index: int);
     callback seed-random-changed(random: bool);
@@ -490,7 +515,10 @@ component SlotRow inherits HorizontalLayout {
 
     Rectangle {
         horizontal-stretch: 1;
-        height: Theme.h;
+        // Taller once filled, so the picture in it can be seen
+        // for what it is, not just named.
+        height: root.data.filled ? 52px : Theme.h;
+        clip: true;
         border-radius: Theme.r;
         // Lit while a drag from outside, or a bin card, is over it.
         background: AiCreate.data.drop-slot == root.slot || landing.has-drag
@@ -498,9 +526,17 @@ component SlotRow inherits HorizontalLayout {
         border-width: AiCreate.data.drop-slot == root.slot || landing.has-drag ? 2px : 1px;
         border-color: AiCreate.data.drop-slot == root.slot || landing.has-drag
             ? Theme.accent : Theme.line;
+        if root.data.thumbnail.width > 0: Image {
+            x: 0;
+            y: 0;
+            width: 72px;
+            height: parent.height;
+            source: root.data.thumbnail;
+            image-fit: cover;
+        }
         Text {
-            x: 8px;
-            width: parent.width - 16px;
+            x: root.data.thumbnail.width > 0 ? 80px : 8px;
+            width: parent.width - self.x - 8px;
             height: parent.height;
             text: root.data.filled ? root.data.name : I18n.t("ai.slotDropHint");
             color: root.data.filled ? Theme.fg : Theme.fg-dim;
@@ -611,6 +647,14 @@ component EnhanceRow inherits HorizontalLayout {
     in property <bool> can-undo;
     spacing: 8px;
 
+    property <string> pick: root.box-index == 1
+        ? AiCreate.data.instruction-pick-image
+        : root.box-index == 2
+            ? AiCreate.data.instruction-pick-music
+            : root.box-index == 3
+                ? AiCreate.data.instruction-pick-lyrics
+                : AiCreate.data.instruction-pick-video;
+
     Button {
         label: AiCreate.data.enhancing == root.box-index
             ? I18n.t("ai.enhancing") : I18n.t("ai.enhance");
@@ -629,6 +673,19 @@ component EnhanceRow inherits HorizontalLayout {
         glyph: Glyph.reset;
         clicked => { AiCreate.enhance-undo(root.box-index); }
     }
+    // Which instructions this section enhances with: Default, or
+    // a set of the person's own, picked and edited right here.
+    Button {
+        label: root.pick == "" ? I18n.t("ai.instructionDefault") : root.pick;
+        clicked => { set-list.show(); }
+    }
+    Button {
+        label: I18n.t("ai.instructions");
+        clicked => {
+            AiCreate.instruction-edit(root.box-index);
+            editor.show();
+        }
+    }
     Rectangle { horizontal-stretch: 1; }
     // The picture boxes: whether Enhance looks at the pictures
     // in the slots, the way the platform page asks.
@@ -646,6 +703,158 @@ component EnhanceRow inherits HorizontalLayout {
             color: Theme.fg-muted;
             font-size: Theme.fs;
             vertical-alignment: center;
+        }
+    }
+
+    set-list := PopupWindow {
+        x: 0;
+        y: root.height + 4px;
+        width: 240px;
+        height: 220px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: Theme.raised;
+            border-width: 1px;
+            border-color: Theme.line-strong;
+            border-radius: Theme.r;
+            clip: true;
+            VerticalLayout {
+                padding: 6px;
+                spacing: 6px;
+                Rectangle {
+                    height: 28px;
+                    border-radius: Theme.r-sm;
+                    background: default-row.has-hover ? Theme.field-hover : transparent;
+                    Text {
+                        x: 8px;
+                        width: parent.width - 16px;
+                        height: parent.height;
+                        text: I18n.t("ai.instructionDefault");
+                        font-size: Theme.fs;
+                        color: root.pick == "" ? Theme.accent : Theme.fg;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    default-row := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            AiCreate.instruction-picked(root.box-index, "");
+                            set-list.close();
+                        }
+                    }
+                }
+                Flickable {
+                    vertical-stretch: 1;
+                    content-height: AiCreate.instruction-sets.length * 28px;
+                    interactive: true;
+                    VerticalLayout {
+                        width: parent.width;
+                        for name[index] in AiCreate.instruction-sets: Rectangle {
+                            height: 28px;
+                            border-radius: Theme.r-sm;
+                            background: set-row.has-hover ? Theme.field-hover : transparent;
+                            Text {
+                                x: 8px;
+                                width: parent.width - 16px;
+                                height: parent.height;
+                                text: name;
+                                font-size: Theme.fs;
+                                color: name == root.pick ? Theme.accent : Theme.fg;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            set-row := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    AiCreate.instruction-picked(root.box-index, name);
+                                    set-list.close();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    editor := PopupWindow {
+        x: 0;
+        y: root.height + 4px;
+        width: 440px;
+        height: 400px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: Theme.raised;
+            border-width: 1px;
+            border-color: Theme.line-strong;
+            border-radius: Theme.r;
+            clip: true;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 8px;
+                Text {
+                    text: I18n.t("ai.instructions");
+                    color: Theme.fg;
+                    font-size: Theme.fs;
+                }
+                Field {
+                    value: AiCreate.data.instruction-edit-name;
+                    placeholder: I18n.t("ai.instructionName");
+                    edited(text) => { AiCreate.instruction-draft-name(text); }
+                }
+                Flickable {
+                    vertical-stretch: 1;
+                    content-height: edit-box.height;
+                    interactive: true;
+                    edit-box := PromptBox {
+                        width: parent.width;
+                        value: AiCreate.data.instruction-edit-text;
+                        placeholder: I18n.t("ai.instructionHint");
+                        edited(text) => { AiCreate.instruction-draft-text(text); }
+                    }
+                }
+                Text {
+                    text: I18n.t("ai.instructionHint");
+                    color: Theme.fg-dim;
+                    font-size: Theme.fs;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Button {
+                        label: I18n.t("ai.instructionNew");
+                        clicked => { AiCreate.instruction-new(root.box-index); }
+                    }
+                    Button {
+                        label: I18n.t("ai.instructionCopy");
+                        clicked => { AiCreate.instruction-copy(root.box-index); }
+                    }
+                    if !AiCreate.data.instruction-edit-default: Button {
+                        label: I18n.t("common.delete");
+                        clicked => {
+                            AiCreate.instruction-delete();
+                            editor.close();
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button {
+                        label: I18n.t("ai.instructionClose");
+                        clicked => {
+                            AiCreate.instruction-close();
+                            editor.close();
+                        }
+                    }
+                    Button {
+                        label: AiCreate.data.instruction-edit-default
+                            ? I18n.t("ai.instructionSaveAsNew")
+                            : I18n.t("ai.instructionSave");
+                        clicked => {
+                            AiCreate.instruction-save();
+                            editor.close();
+                        }
+                    }
+                }
+            }
         }
     }
 }

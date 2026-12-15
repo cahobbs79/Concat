@@ -81,10 +81,10 @@ mod inspector;
 mod keyboard;
 mod keyframes;
 mod menus;
-mod paste_settings;
 #[cfg(test)]
 mod merge_words_tests;
 mod monitor;
+mod paste_settings;
 mod placing;
 mod project_files;
 mod publish;
@@ -902,6 +902,7 @@ pub struct Models {
     pub ai_references: Rc<VecModel<AiSlotData>>,
     pub ai_bin_images: Rc<VecModel<SharedString>>,
     pub ai_bin_videos: Rc<VecModel<SharedString>>,
+    pub ai_instruction_sets: Rc<VecModel<SharedString>>,
 }
 
 impl Models {
@@ -987,6 +988,7 @@ impl Models {
             ai_references: Rc::new(VecModel::default()),
             ai_bin_images: Rc::new(VecModel::default()),
             ai_bin_videos: Rc::new(VecModel::default()),
+            ai_instruction_sets: Rc::new(VecModel::default()),
         }
     }
 }

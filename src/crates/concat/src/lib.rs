@@ -693,6 +693,8 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
             .set_bin_images(ModelRc::from(models.ai_bin_images.clone()));
         app.global::<AiCreate>()
             .set_bin_videos(ModelRc::from(models.ai_bin_videos.clone()));
+        app.global::<AiCreate>()
+            .set_instruction_sets(ModelRc::from(models.ai_instruction_sets.clone()));
         let styles = app.global::<crate::ui::CaptionStyles>();
         styles.set_cards(ModelRc::from(models.caption_cards.clone()));
         app.global::<crate::ui::CaptionList>()
@@ -2863,6 +2865,36 @@ fn start(project: Option<std::path::PathBuf>, smoke: Smoke) -> Result<(), slint:
         }));
         page.on_enhance_remove_model(on_window!(|state| {
             state.handle(Msg::AiCreate(AiMsg::EnhanceRemoveModel));
+        }));
+        page.on_instruction_picked(on_window!(|state, box_: i32, name: SharedString| {
+            state.handle(Msg::AiCreate(AiMsg::InstructionPicked(
+                box_,
+                name.to_string(),
+            )));
+        }));
+        page.on_instruction_edit(on_window!(|state, box_: i32| {
+            state.handle(Msg::AiCreate(AiMsg::InstructionEdit(box_)));
+        }));
+        page.on_instruction_new(on_window!(|state, box_: i32| {
+            state.handle(Msg::AiCreate(AiMsg::InstructionNew(box_)));
+        }));
+        page.on_instruction_copy(on_window!(|state, box_: i32| {
+            state.handle(Msg::AiCreate(AiMsg::InstructionCopy(box_)));
+        }));
+        page.on_instruction_draft_name(on_window!(|state, name: SharedString| {
+            state.handle(Msg::AiCreate(AiMsg::InstructionDraftName(name.to_string())));
+        }));
+        page.on_instruction_draft_text(on_window!(|state, text: SharedString| {
+            state.handle(Msg::AiCreate(AiMsg::InstructionDraftText(text.to_string())));
+        }));
+        page.on_instruction_save(on_window!(|state| {
+            state.handle(Msg::AiCreate(AiMsg::InstructionSave));
+        }));
+        page.on_instruction_delete(on_window!(|state| {
+            state.handle(Msg::AiCreate(AiMsg::InstructionDelete));
+        }));
+        page.on_instruction_close(on_window!(|state| {
+            state.handle(Msg::AiCreate(AiMsg::InstructionClose));
         }));
         page.on_placement_changed(on_window!(|state, index: i32| {
             state.handle(Msg::AiCreate(AiMsg::PlacementChanged(index)));

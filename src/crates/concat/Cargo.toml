@@ -142,7 +142,7 @@ serde_json.workspace = true
 toml = "1.1"
 
 # JPEG encoding for the media artwork cache.
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp"] }
 
 [build-dependencies]
 slint-build = "1.19"

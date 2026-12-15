@@ -659,6 +659,48 @@ pub struct AiPrefs {
     /// 2 on a new track at the playhead, 3 swapped into the clip an
     /// upscale was asked from.
     pub placement: usize,
+    /// The person's own enhance instruction sets, by name, one
+    /// text per section. The built-in Default set is not stored:
+    /// it is the recipes themselves and cannot be edited away.
+    pub enhance_instruction_sets: Vec<AiInstructionSetPrefs>,
+    /// Which instruction set each section enhances with, by name:
+    /// video, image, music description, lyrics. Empty is Default.
+    pub enhance_instruction_picks: [String; 4],
+}
+
+/// One named set of enhance instructions, a text for each section.
+/// A section left empty enhances with the built-in recipe.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AiInstructionSetPrefs {
+    pub name: String,
+    pub video: String,
+    pub image: String,
+    pub music: String,
+    pub lyrics: String,
+}
+
+impl AiInstructionSetPrefs {
+    /// The words for one section: 0 video, 1 image, 2 music
+    /// description, 3 lyrics.
+    pub fn text(&self, section: usize) -> &str {
+        match section {
+            1 => &self.image,
+            2 => &self.music,
+            3 => &self.lyrics,
+            _ => &self.video,
+        }
+    }
+
+    /// Sets the words for one section.
+    pub fn set_text(&mut self, section: usize, words: String) {
+        match section {
+            1 => self.image = words,
+            2 => self.music = words,
+            3 => self.lyrics = words,
+            _ => self.video = words,
+        }
+    }
 }
 
 impl Default for AiPrefs {
@@ -699,6 +741,8 @@ impl Default for AiPrefs {
             enhance_look: true,
             upscale_megapixels: 1.0,
             placement: 0,
+            enhance_instruction_sets: Vec::new(),
+            enhance_instruction_picks: [String::new(), String::new(), String::new(), String::new()],
         }
     }
 }
